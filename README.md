@@ -43,5 +43,17 @@ Buka http://localhost:3000
 Contoh DATABASE_URL:
 `postgresql+psycopg://postgres:password@localhost:5432/toko_bangunan`
 
-## Status
-Fondasi MVP: katalog, lokasi, barcode lookup, penyesuaian stok, dan UI awal. Modul transaksi kasir penuh, autentikasi/role, audit log, dan deployment produksi adalah tahap berikutnya.
+## Fitur aplikasi
+- Dashboard ringkasan jumlah barang, total unit, omzet dan transaksi harian, serta peringatan stok minimum.
+- Katalog barang dengan kategori, satuan, SKU, barcode internal/pabrik, harga jual, stok minimum, dan lokasi penyimpanan.
+- Pencarian barang berdasarkan nama, SKU, kategori, dan barcode.
+- Kasir dengan keranjang, diskon, metode pembayaran, validasi pembayaran, dan perhitungan kembalian.
+- Scan barcode menggunakan kamera HP atau scanner USB mode keyboard.
+- Penerimaan/pembelian barang dari supplier yang otomatis menambah stok.
+- Mutasi stok untuk penjualan, barang masuk, dan penyesuaian manual.
+- Laporan riwayat penjualan dan pembelian.
+- Pengelolaan lokasi gudang/rak.
+- Tampilan responsif untuk desktop, tablet, dan ponsel.
+
+## Catatan kesiapan produksi
+Aplikasi ini merupakan fondasi operasional lokal. Sebelum digunakan untuk operasional bisnis multi-kasir, tambahkan autentikasi dan hak akses pengguna, audit log yang lebih lengkap, backup database terjadwal, serta pengujian transaksi bersamaan. Untuk beberapa perangkat, gunakan PostgreSQL dan satu backend terpusat.
