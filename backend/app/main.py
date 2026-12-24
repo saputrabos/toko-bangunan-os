@@ -46,7 +46,9 @@ def create_location(payload: schemas.LocationCreate, db: Session = Depends(get_d
 @app.get("/products")
 def list_products(search: str = "", db: Session = Depends(get_db)):
     q=db.query(models.Product).options(joinedload(models.Product.locations).joinedload(models.ProductLocation.location)).filter_by(is_active=True)
-    if search: q=q.filter(or_(models.Product.name.ilike(f"%{search}%"),models.Product.sku.ilike(f"%{search}%"),models.Product.barcode.ilike(f"%{search}%")))
+    if search:
+        term=f"%{search}%"
+        q=q.filter(or_(models.Product.name.ilike(term),models.Product.sku.ilike(term),models.Product.barcode.ilike(term),models.Product.factory_barcode.ilike(term),models.Product.category.ilike(term)))
     return [product_dict(p) for p in q.order_by(models.Product.name).all()]
 
 @app.post("/products")
@@ -91,12 +93,16 @@ def list_sales(db: Session = Depends(get_db)):
 
 @app.post("/sales")
 def create_sale(payload: schemas.SaleCreate, db: Session = Depends(get_db)):
-    prepared=[]; subtotal=0
+    # Gabungkan baris produk yang sama agar stok tidak lolos validasi saat item duplikat dikirim.
+    quantities={}
     for item in payload.items:
-        p=db.query(models.Product).filter_by(id=item.product_id,is_active=True).with_for_update().first()
-        if not p: raise HTTPException(404,f"Produk ID {item.product_id} tidak ditemukan")
-        if p.stock < item.quantity: raise HTTPException(400,f"Stok {p.name} tidak mencukupi (tersedia {p.stock})")
-        line=p.price*item.quantity; subtotal+=line; prepared.append((p,item.quantity,line))
+        quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
+    prepared=[]; subtotal=0
+    for product_id, quantity in quantities.items():
+        p=db.query(models.Product).filter_by(id=product_id,is_active=True).with_for_update().first()
+        if not p: raise HTTPException(404,f"Produk ID {product_id} tidak ditemukan")
+        if p.stock < quantity: raise HTTPException(400,f"Stok {p.name} tidak mencukupi (tersedia {p.stock})")
+        line=p.price*quantity; subtotal+=line; prepared.append((p,quantity,line))
     if payload.discount > subtotal: raise HTTPException(400,"Diskon melebihi subtotal")
     total=subtotal-payload.discount
     if payload.paid < total: raise HTTPException(400,"Uang pembayaran kurang")
@@ -115,11 +121,18 @@ def list_purchases(db: Session = Depends(get_db)):
 
 @app.post("/purchases")
 def create_purchase(payload: schemas.PurchaseCreate, db: Session = Depends(get_db)):
-    prepared=[]; total=0
+    # Gabungkan produk yang sama agar mutasi stok dan rincian pembelian konsisten.
+    quantities={}
     for item in payload.items:
-        p=db.query(models.Product).filter_by(id=item.product_id,is_active=True).first()
-        if not p: raise HTTPException(404,f"Produk ID {item.product_id} tidak ditemukan")
-        line=item.cost*item.quantity; total+=line; prepared.append((p,item.quantity,item.cost,line))
+        current=quantities.get(item.product_id,{"quantity":0,"cost":item.cost})
+        current["quantity"]+=item.quantity
+        current["cost"]=item.cost
+        quantities[item.product_id]=current
+    prepared=[]; total=0
+    for product_id, values in quantities.items():
+        p=db.query(models.Product).filter_by(id=product_id,is_active=True).first()
+        if not p: raise HTTPException(404,f"Produk ID {product_id} tidak ditemukan")
+        line=values["cost"]*values["quantity"]; total+=line; prepared.append((p,values["quantity"],values["cost"],line))
     purchase=models.Purchase(invoice="PO-"+uuid.uuid4().hex[:8].upper(),supplier_name=payload.supplier_name,note=payload.note,total=total)
     db.add(purchase); db.flush()
     for p,qty,cost,line in prepared:
