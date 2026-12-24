@@ -38,3 +38,26 @@ class ProductOut(BaseModel):
 class StockAdjustment(BaseModel):
     change: int
     note: str = "Penyesuaian stok"
+
+
+# Skema transaksi kasir dan pembelian stok.
+class SaleItemCreate(BaseModel):
+    product_id: int
+    quantity: int = Field(gt=0)
+
+class SaleCreate(BaseModel):
+    customer_name: str = "Pelanggan umum"
+    discount: int = Field(default=0, ge=0)
+    paid: int = Field(ge=0)
+    payment_method: str = "Tunai"
+    items: list[SaleItemCreate] = Field(min_length=1)
+
+class PurchaseItemCreate(BaseModel):
+    product_id: int
+    quantity: int = Field(gt=0)
+    cost: int = Field(ge=0)
+
+class PurchaseCreate(BaseModel):
+    supplier_name: str = ""
+    note: str = ""
+    items: list[PurchaseItemCreate] = Field(min_length=1)
