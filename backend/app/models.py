@@ -41,3 +41,58 @@ class StockMovement(Base):
     change = Column(Integer, nullable=False)
     note = Column(String(255), default="")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+# Modul transaksi: tabel baru ditambahkan tanpa menghapus tabel inventaris lama.
+class Sale(Base):
+    __tablename__ = "sales"
+    id = Column(Integer, primary_key=True, index=True)
+    invoice = Column(String(40), unique=True, nullable=False, index=True)
+    customer_name = Column(String(160), default="Pelanggan umum")
+    subtotal = Column(Integer, default=0)
+    discount = Column(Integer, default=0)
+    total = Column(Integer, default=0)
+    paid = Column(Integer, default=0)
+    change = Column(Integer, default=0)
+    payment_method = Column(String(30), default="Tunai")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    items = relationship("SaleItem", back_populates="sale", cascade="all, delete-orphan")
+
+class SaleItem(Base):
+    __tablename__ = "sale_items"
+    id = Column(Integer, primary_key=True)
+    sale_id = Column(Integer, ForeignKey("sales.id"), nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    product_name = Column(String(180), nullable=False)
+    quantity = Column(Integer, nullable=False)
+    price = Column(Integer, nullable=False)
+    line_total = Column(Integer, nullable=False)
+    sale = relationship("Sale", back_populates="items")
+
+class Supplier(Base):
+    __tablename__ = "suppliers"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(160), nullable=False)
+    phone = Column(String(40), default="")
+    address = Column(Text, default="")
+
+class Purchase(Base):
+    __tablename__ = "purchases"
+    id = Column(Integer, primary_key=True, index=True)
+    invoice = Column(String(40), unique=True, nullable=False, index=True)
+    supplier_name = Column(String(160), default="")
+    total = Column(Integer, default=0)
+    note = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    items = relationship("PurchaseItem", back_populates="purchase", cascade="all, delete-orphan")
+
+class PurchaseItem(Base):
+    __tablename__ = "purchase_items"
+    id = Column(Integer, primary_key=True)
+    purchase_id = Column(Integer, ForeignKey("purchases.id"), nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    product_name = Column(String(180), nullable=False)
+    quantity = Column(Integer, nullable=False)
+    cost = Column(Integer, nullable=False)
+    line_total = Column(Integer, nullable=False)
+    purchase = relationship("Purchase", back_populates="items")
