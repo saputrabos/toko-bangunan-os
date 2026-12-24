@@ -1,4 +1,5 @@
 import io, os, uuid
+from datetime import date
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -9,20 +10,29 @@ from barcode.writer import SVGWriter
 from .database import Base, engine, get_db
 from . import models, schemas
 
+# create_all menambahkan tabel baru dan mempertahankan data inventaris yang sudah ada.
 Base.metadata.create_all(bind=engine)
-app = FastAPI(title="Toko Bangunan OS API", version="0.1.0")
-origins = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+app = FastAPI(title="Toko Bangunan OS API", version="0.2.0")
+origins = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in origins], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 def product_dict(p):
     return {"id":p.id,"sku":p.sku,"name":p.name,"category":p.category or "","unit":p.unit,"barcode":p.barcode,"factory_barcode":p.factory_barcode,"stock":p.stock,"min_stock":p.min_stock,"price":p.price,"locations":[f"{x.location.name} ({x.quantity})" for x in p.locations]}
+
+def sale_dict(s):
+    return {"id":s.id,"invoice":s.invoice,"customer_name":s.customer_name,"subtotal":s.subtotal,"discount":s.discount,"total":s.total,"paid":s.paid,"change":s.change,"payment_method":s.payment_method,"created_at":s.created_at.isoformat() if s.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"price":i.price,"line_total":i.line_total} for i in s.items]}
+
+def purchase_dict(p):
+    return {"id":p.id,"invoice":p.invoice,"supplier_name":p.supplier_name,"total":p.total,"note":p.note,"created_at":p.created_at.isoformat() if p.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"cost":i.cost,"line_total":i.line_total} for i in p.items]}
 
 @app.get("/health")
 def health(): return {"status":"ok","app":"Toko Bangunan OS"}
 
 @app.get("/dashboard")
 def dashboard(db: Session = Depends(get_db)):
-    return {"products":db.query(models.Product).filter_by(is_active=True).count(),"locations":db.query(models.Location).count(),"low_stock":db.query(models.Product).filter(models.Product.stock <= models.Product.min_stock, models.Product.is_active == True).count(),"total_units":db.query(func.coalesce(func.sum(models.Product.stock),0)).scalar()}
+    today = date.today().isoformat()
+    sales_today = db.query(models.Sale).filter(func.date(models.Sale.created_at)==today).all()
+    return {"products":db.query(models.Product).filter_by(is_active=True).count(),"locations":db.query(models.Location).count(),"low_stock":db.query(models.Product).filter(models.Product.stock <= models.Product.min_stock, models.Product.is_active == True).count(),"total_units":db.query(func.coalesce(func.sum(models.Product.stock),0)).scalar(),"revenue_today":sum(x.total for x in sales_today),"transactions_today":len(sales_today),"sales_count":db.query(models.Sale).count(),"recent_sales":[sale_dict(x) for x in db.query(models.Sale).order_by(models.Sale.id.desc()).limit(6).all()]}
 
 @app.get("/locations", response_model=list[schemas.LocationOut])
 def list_locations(db: Session = Depends(get_db)):
@@ -72,6 +82,58 @@ def adjust_stock(product_id: int, payload: schemas.StockAdjustment, db: Session 
     if p.stock + payload.change < 0: raise HTTPException(400,"Stok tidak boleh kurang dari nol")
     p.stock += payload.change
     db.add(models.StockMovement(product_id=product_id,change=payload.change,note=payload.note))
-    if p.locations:
-        p.locations[0].quantity=max(0,p.locations[0].quantity+payload.change)
-    db.commit(); return product_dict(p)
+    if p.locations: p.locations[0].quantity=max(0,p.locations[0].quantity+payload.change)
+    db.commit(); db.refresh(p); return product_dict(p)
+
+@app.get("/sales")
+def list_sales(db: Session = Depends(get_db)):
+    return [sale_dict(x) for x in db.query(models.Sale).order_by(models.Sale.id.desc()).limit(100).all()]
+
+@app.post("/sales")
+def create_sale(payload: schemas.SaleCreate, db: Session = Depends(get_db)):
+    prepared=[]; subtotal=0
+    for item in payload.items:
+        p=db.query(models.Product).filter_by(id=item.product_id,is_active=True).with_for_update().first()
+        if not p: raise HTTPException(404,f"Produk ID {item.product_id} tidak ditemukan")
+        if p.stock < item.quantity: raise HTTPException(400,f"Stok {p.name} tidak mencukupi (tersedia {p.stock})")
+        line=p.price*item.quantity; subtotal+=line; prepared.append((p,item.quantity,line))
+    if payload.discount > subtotal: raise HTTPException(400,"Diskon melebihi subtotal")
+    total=subtotal-payload.discount
+    if payload.paid < total: raise HTTPException(400,"Uang pembayaran kurang")
+    sale=models.Sale(invoice="INV-"+uuid.uuid4().hex[:8].upper(),customer_name=payload.customer_name or "Pelanggan umum",subtotal=subtotal,discount=payload.discount,total=total,paid=payload.paid,change=payload.paid-total,payment_method=payload.payment_method)
+    db.add(sale); db.flush()
+    for p,qty,line in prepared:
+        p.stock-=qty
+        db.add(models.SaleItem(sale_id=sale.id,product_id=p.id,product_name=p.name,quantity=qty,price=p.price,line_total=line))
+        db.add(models.StockMovement(product_id=p.id,change=-qty,note=f"Penjualan {sale.invoice}"))
+        if p.locations: p.locations[0].quantity=max(0,p.locations[0].quantity-qty)
+    db.commit(); db.refresh(sale); return sale_dict(sale)
+
+@app.get("/purchases")
+def list_purchases(db: Session = Depends(get_db)):
+    return [purchase_dict(x) for x in db.query(models.Purchase).order_by(models.Purchase.id.desc()).limit(100).all()]
+
+@app.post("/purchases")
+def create_purchase(payload: schemas.PurchaseCreate, db: Session = Depends(get_db)):
+    prepared=[]; total=0
+    for item in payload.items:
+        p=db.query(models.Product).filter_by(id=item.product_id,is_active=True).first()
+        if not p: raise HTTPException(404,f"Produk ID {item.product_id} tidak ditemukan")
+        line=item.cost*item.quantity; total+=line; prepared.append((p,item.quantity,item.cost,line))
+    purchase=models.Purchase(invoice="PO-"+uuid.uuid4().hex[:8].upper(),supplier_name=payload.supplier_name,note=payload.note,total=total)
+    db.add(purchase); db.flush()
+    for p,qty,cost,line in prepared:
+        p.stock+=qty
+        db.add(models.PurchaseItem(purchase_id=purchase.id,product_id=p.id,product_name=p.name,quantity=qty,cost=cost,line_total=line))
+        db.add(models.StockMovement(product_id=p.id,change=qty,note=f"Barang masuk {purchase.invoice}"))
+        if p.locations: p.locations[0].quantity+=qty
+    db.commit(); db.refresh(purchase); return purchase_dict(purchase)
+
+@app.get("/stock-movements")
+def stock_movements(db: Session = Depends(get_db)):
+    rows=db.query(models.StockMovement).order_by(models.StockMovement.id.desc()).limit(100).all()
+    result=[]
+    for x in rows:
+        p=db.get(models.Product,x.product_id)
+        result.append({"id":x.id,"product_name":p.name if p else "Barang dihapus","change":x.change,"note":x.note,"created_at":x.created_at.isoformat() if x.created_at else None})
+    return result
