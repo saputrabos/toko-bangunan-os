@@ -7,10 +7,23 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(80), unique=True, nullable=False, index=True)
     full_name = Column(String(120), nullable=False)
+    profile_description = Column(Text, default="", nullable=False)
+    profile_image = Column(Text, nullable=True)
     password_hash = Column(String(255), nullable=False)
     is_owner = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    push_subscriptions = relationship("PushSubscription", back_populates="user", cascade="all, delete-orphan")
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    endpoint = Column(Text, nullable=False, unique=True)
+    p256dh = Column(Text, nullable=False)
+    auth = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    user = relationship("User", back_populates="push_subscriptions")
 
 class Location(Base):
     __tablename__ = "locations"
@@ -31,6 +44,7 @@ class Product(Base):
     stock = Column(Integer, default=0)
     min_stock = Column(Integer, default=0)
     price = Column(Integer, default=0)
+    cost = Column(Integer, default=0)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     locations = relationship("ProductLocation", back_populates="product", cascade="all, delete-orphan")
@@ -63,6 +77,12 @@ class Sale(Base):
     paid = Column(Integer, default=0)
     change = Column(Integer, default=0)
     payment_method = Column(String(30), default="Tunai")
+    cashier_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    cashier_name = Column(String(120), nullable=True)
+    status = Column(String(20), default="completed")
+    cancelled_at = Column(DateTime(timezone=True), nullable=True)
+    cancel_reason = Column(Text, default="")
+    is_hidden = Column(Boolean, default=False, nullable=False, server_default="false")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     items = relationship("SaleItem", back_populates="sale", cascade="all, delete-orphan")
 
@@ -74,6 +94,7 @@ class SaleItem(Base):
     product_name = Column(String(180), nullable=False)
     quantity = Column(Integer, nullable=False)
     price = Column(Integer, nullable=False)
+    cost = Column(Integer, default=0)
     line_total = Column(Integer, nullable=False)
     sale = relationship("Sale", back_populates="items")
 
@@ -91,6 +112,9 @@ class Purchase(Base):
     supplier_name = Column(String(160), default="")
     total = Column(Integer, default=0)
     note = Column(Text, default="")
+    paid_amount = Column(Integer, default=0)
+    payment_status = Column(String(20), default="paid")
+    is_hidden = Column(Boolean, default=False, nullable=False, server_default="false")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     items = relationship("PurchaseItem", back_populates="purchase", cascade="all, delete-orphan")
 
@@ -104,3 +128,12 @@ class PurchaseItem(Base):
     cost = Column(Integer, nullable=False)
     line_total = Column(Integer, nullable=False)
     purchase = relationship("Purchase", back_populates="items")
+
+class OperationalExpense(Base):
+    __tablename__ = "operational_expenses"
+    id = Column(Integer, primary_key=True)
+    category = Column(String(100), nullable=False)
+    description = Column(Text, default="")
+    amount = Column(Integer, nullable=False)
+    expense_date = Column(DateTime(timezone=True), server_default=func.now())
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
