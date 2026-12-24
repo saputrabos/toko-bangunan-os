@@ -1,20 +1,159 @@
 import io, os, uuid
-from datetime import date
-from fastapi import FastAPI, Depends, HTTPException
+from datetime import date, datetime, timedelta, timezone
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_, func
+from pydantic import BaseModel, Field
+from typing import Optional
 from barcode import Code128
 from barcode.writer import SVGWriter
-from .database import Base, engine, get_db
+from pwdlib import PasswordHash
+import jwt
+from jwt import InvalidTokenError
+from .database import Base, engine, get_db, SessionLocal
 from . import models, schemas
 
-# create_all menambahkan tabel baru dan mempertahankan data inventaris yang sudah ada.
+# Tabel baru dibuat tanpa menghapus data inventaris yang sudah ada.
 Base.metadata.create_all(bind=engine)
-app = FastAPI(title="Toko Bangunan OS API", version="0.2.0")
+app = FastAPI(title="Toko Bangunan OS API", version="0.3.0")
 origins = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in origins], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+# Kunci JWT wajib diganti pada deployment melalui environment variable.
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-change-this-secret-key-before-deployment-2026")
+TOKEN_MINUTES = int(os.getenv("TOKEN_EXPIRE_MINUTES", "720"))
+password_hash = PasswordHash.recommended()
+
+class LoginInput(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=128)
+
+class SetupInput(LoginInput):
+    full_name: str = Field(min_length=1, max_length=120)
+
+class UserCreate(BaseModel):
+    username: str = Field(min_length=3, max_length=80)
+    full_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+
+class UserUpdate(BaseModel):
+    full_name: str = Field(min_length=1, max_length=120)
+    is_active: bool = True
+
+class PasswordInput(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+def user_payload(user):
+    return {"id": user.id, "username": user.username, "full_name": user.full_name, "is_owner": user.is_owner, "is_active": user.is_active, "created_at": user.created_at.isoformat() if user.created_at else None}
+
+def create_token(user):
+    now = datetime.now(timezone.utc)
+    return jwt.encode({"sub": str(user.id), "iat": now, "exp": now + timedelta(minutes=TOKEN_MINUTES)}, SECRET_KEY, algorithm="HS256")
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    # Hanya endpoint kesehatan, login, dan setup pertama yang boleh diakses tanpa token.
+    public_paths = {"/health", "/auth/status", "/auth/setup", "/auth/login", "/docs", "/openapi.json", "/redoc"}
+    if request.url.path in public_paths or request.url.path.endswith("/barcode.svg") or request.method == "OPTIONS":
+        return await call_next(request)
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        return JSONResponse(status_code=401, content={"detail": "Silakan login terlebih dahulu"})
+    db = SessionLocal()
+    try:
+        payload = jwt.decode(header[7:], SECRET_KEY, algorithms=["HS256"])
+        user = db.get(models.User, int(payload["sub"]))
+        if not user or not user.is_active:
+            return JSONResponse(status_code=401, content={"detail": "Akun tidak aktif atau sesi berakhir"})
+        request.state.user_id = user.id
+        request.state.is_owner = user.is_owner
+    except (InvalidTokenError, ValueError, KeyError, TypeError):
+        return JSONResponse(status_code=401, content={"detail": "Sesi tidak valid. Silakan login kembali"})
+    finally:
+        db.close()
+    return await call_next(request)
+
+def require_owner(request: Request):
+    if not getattr(request.state, "is_owner", False):
+        raise HTTPException(403, "Hanya pemilik yang dapat mengelola pengguna")
+
+@app.get("/health")
+def health(): return {"status":"ok","app":"Toko Bangunan OS"}
+
+@app.get("/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    return {"setup_required": db.query(models.User).count() == 0}
+
+@app.post("/auth/setup")
+def setup_owner(payload: SetupInput, db: Session = Depends(get_db)):
+    if db.query(models.User).count():
+        raise HTTPException(409, "Akun pemilik sudah dibuat")
+    username = payload.username.strip().lower()
+    if db.query(models.User).filter_by(username=username).first():
+        raise HTTPException(409, "Username sudah digunakan")
+    user = models.User(username=username, full_name=payload.full_name.strip(), password_hash=password_hash.hash(payload.password), is_owner=True, is_active=True)
+    db.add(user); db.commit(); db.refresh(user)
+    return {"access_token": create_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+@app.post("/auth/login")
+def login(payload: LoginInput, db: Session = Depends(get_db)):
+    username = payload.username.strip().lower()
+    user = db.query(models.User).filter_by(username=username).first()
+    if not user or not user.is_active or not password_hash.verify(payload.password, user.password_hash):
+        raise HTTPException(401, "Username atau password salah")
+    return {"access_token": create_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+@app.get("/auth/me")
+def current_user(request: Request, db: Session = Depends(get_db)):
+    user = db.get(models.User, request.state.user_id)
+    return user_payload(user)
+
+@app.get("/auth/users")
+def list_users(request: Request, db: Session = Depends(get_db)):
+    require_owner(request)
+    return [user_payload(x) for x in db.query(models.User).order_by(models.User.id).all()]
+
+@app.post("/auth/users")
+def add_user(payload: UserCreate, request: Request, db: Session = Depends(get_db)):
+    require_owner(request)
+    username = payload.username.strip().lower()
+    if db.query(models.User).filter_by(username=username).first():
+        raise HTTPException(409, "Username sudah digunakan")
+    user = models.User(username=username, full_name=payload.full_name.strip(), password_hash=password_hash.hash(payload.password), is_owner=False, is_active=True)
+    db.add(user); db.commit(); db.refresh(user)
+    return user_payload(user)
+
+@app.patch("/auth/users/{user_id}")
+def edit_user(user_id: int, payload: UserUpdate, request: Request, db: Session = Depends(get_db)):
+    require_owner(request)
+    user = db.get(models.User, user_id)
+    if not user: raise HTTPException(404, "Pengguna tidak ditemukan")
+    if user.is_owner and not payload.is_active: raise HTTPException(400, "Akun pemilik utama tidak dapat dinonaktifkan")
+    user.full_name = payload.full_name.strip()
+    user.is_active = payload.is_active
+    db.commit(); db.refresh(user)
+    return user_payload(user)
+
+@app.delete("/auth/users/{user_id}")
+def delete_user(user_id: int, request: Request, db: Session = Depends(get_db)):
+    require_owner(request)
+    user = db.get(models.User, user_id)
+    if not user: raise HTTPException(404, "Pengguna tidak ditemukan")
+    if user.is_owner: raise HTTPException(400, "Akun pemilik tidak dapat dihapus")
+    db.delete(user); db.commit()
+    return {"message": "Pengguna berhasil dihapus"}
+
+@app.put("/auth/password")
+def change_password(payload: PasswordInput, request: Request, db: Session = Depends(get_db)):
+    user = db.get(models.User, request.state.user_id)
+    if not password_hash.verify(payload.current_password, user.password_hash):
+        raise HTTPException(400, "Password saat ini tidak sesuai")
+    user.password_hash = password_hash.hash(payload.new_password)
+    db.commit()
+    return {"message": "Password berhasil diganti"}
 
 def product_dict(p):
     return {"id":p.id,"sku":p.sku,"name":p.name,"category":p.category or "","unit":p.unit,"barcode":p.barcode,"factory_barcode":p.factory_barcode,"stock":p.stock,"min_stock":p.min_stock,"price":p.price,"locations":[f"{x.location.name} ({x.quantity})" for x in p.locations]}
@@ -24,9 +163,6 @@ def sale_dict(s):
 
 def purchase_dict(p):
     return {"id":p.id,"invoice":p.invoice,"supplier_name":p.supplier_name,"total":p.total,"note":p.note,"created_at":p.created_at.isoformat() if p.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"cost":i.cost,"line_total":i.line_total} for i in p.items]}
-
-@app.get("/health")
-def health(): return {"status":"ok","app":"Toko Bangunan OS"}
 
 @app.get("/dashboard")
 def dashboard(db: Session = Depends(get_db)):
@@ -93,10 +229,8 @@ def list_sales(db: Session = Depends(get_db)):
 
 @app.post("/sales")
 def create_sale(payload: schemas.SaleCreate, db: Session = Depends(get_db)):
-    # Gabungkan baris produk yang sama agar stok tidak lolos validasi saat item duplikat dikirim.
     quantities={}
-    for item in payload.items:
-        quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
+    for item in payload.items: quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
     prepared=[]; subtotal=0
     for product_id, quantity in quantities.items():
         p=db.query(models.Product).filter_by(id=product_id,is_active=True).with_for_update().first()
@@ -121,13 +255,10 @@ def list_purchases(db: Session = Depends(get_db)):
 
 @app.post("/purchases")
 def create_purchase(payload: schemas.PurchaseCreate, db: Session = Depends(get_db)):
-    # Gabungkan produk yang sama agar mutasi stok dan rincian pembelian konsisten.
     quantities={}
     for item in payload.items:
         current=quantities.get(item.product_id,{"quantity":0,"cost":item.cost})
-        current["quantity"]+=item.quantity
-        current["cost"]=item.cost
-        quantities[item.product_id]=current
+        current["quantity"]+=item.quantity; current["cost"]=item.cost; quantities[item.product_id]=current
     prepared=[]; total=0
     for product_id, values in quantities.items():
         p=db.query(models.Product).filter_by(id=product_id,is_active=True).first()

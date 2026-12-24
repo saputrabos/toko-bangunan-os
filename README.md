@@ -30,7 +30,7 @@ npm run dev
 ```
 Buka http://localhost:3000
 
-## Catatan penggunaan
+## Login dan akun pengguna\n- Saat pertama kali membuka aplikasi, buat akun pemilik melalui halaman setup. Akun pemilik hanya dapat dibuat sekali.\n- Setelah itu, login menggunakan username dan password. Tidak ada pendaftaran publik.\n- Pemilik dapat membuka menu **Akun & pengguna** untuk membuat, menonaktifkan, dan menghapus akun karyawan.\n- Semua pengguna yang login dapat menggunakan dashboard; hanya pemilik yang dapat mengelola akun pengguna.\n- Setiap pengguna dapat mengganti password dari menu **Akun & pengguna**. Password disimpan dalam bentuk hash Argon2.\n- Sesi login berlaku 12 jam secara default.\n\n## Catatan penggunaan
 - Daftarkan lokasi (contoh: Gudang B2), lalu daftarkan barang.
 - Sistem membuat barcode internal Code 128 jika barcode pabrik tidak diisi.
 - Satu barcode mewakili satu jenis/varian barang, bukan setiap batang/unit stok.
@@ -56,4 +56,4 @@ Contoh DATABASE_URL:
 - Tampilan responsif untuk desktop, tablet, dan ponsel.
 
 ## Catatan kesiapan produksi
-Aplikasi ini merupakan fondasi operasional lokal. Sebelum digunakan untuk operasional bisnis multi-kasir, tambahkan autentikasi dan hak akses pengguna, audit log yang lebih lengkap, backup database terjadwal, serta pengujian transaksi bersamaan. Untuk beberapa perangkat, gunakan PostgreSQL dan satu backend terpusat.
+Aplikasi ini merupakan fondasi operasional lokal. Sebelum digunakan untuk operasional bisnis multi-kasir, siapkan SECRET_KEY yang kuat, PostgreSQL terpusat, HTTPS, backup database terjadwal, serta pengujian transaksi bersamaan. Untuk beberapa perangkat, gunakan PostgreSQL dan satu backend terpusat.

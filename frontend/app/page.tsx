@@ -15,12 +15,12 @@ type CartItem = { product:Product; quantity:number; cost?:number };
 type Sale = { id:number; invoice:string; customer_name:string; subtotal:number; discount:number; total:number; paid:number; change:number; payment_method:string; created_at:string; items:{product_name:string;quantity:number;price:number;line_total:number}[] };
 type Purchase = { id:number; invoice:string; supplier_name:string; total:number; note:string; created_at:string; items:{product_name:string;quantity:number;cost:number;line_total:number}[] };
 type Stats = { products:number; locations:number; low_stock:number; total_units:number; revenue_today:number; transactions_today:number; sales_count:number; recent_sales:Sale[] };
-type Tab = "overview"|"products"|"pos"|"purchases"|"movements"|"reports"|"locations";
+type Tab = "overview"|"products"|"pos"|"purchases"|"movements"|"reports"|"locations"|"users";
 const money = (n:number) => "Rp " + (n||0).toLocaleString("id-ID");
 const dateTime = (s:string) => s ? new Date(s).toLocaleString("id-ID",{dateStyle:"medium",timeStyle:"short"}) : "-";
 
 async function request(path:string, options?:RequestInit) {
-  const response = await fetch(API+path, { ...options, headers:{ "Content-Type":"application/json", ...(options?.headers||{}) } });
+  const token = typeof window !== "undefined" ? localStorage.getItem("toko_access_token") : null;\n  const response = await fetch(API+path, { ...options, headers:{ "Content-Type":"application/json", ...(token ? { Authorization: "Bearer "+token } : {}), ...(options?.headers||{}) } });
   const data = await response.json().catch(()=>({detail:"Respons server tidak valid"}));
   if (!response.ok) throw new Error(data.detail || "Permintaan gagal");
   return data;
@@ -239,7 +239,7 @@ export default function Home() {
 
       {tab==="reports"&&<div className="page-content"><div className="page-intro"><div><h2>Laporan penjualan</h2><p>Riwayat transaksi dan ringkasan omzet toko.</p></div><button className="button button-outline" onClick={()=>window.print()}><Printer size={16}/> Cetak laporan</button></div><div className="metric-grid report-metrics"><Metric icon={<ShoppingCart/>} label="Total transaksi" value={String(stats.sales_count)} hint="Seluruh transaksi tersimpan" tone="green"/><Metric icon={<WalletIcon/>} label="Omzet hari ini" value={money(stats.revenue_today)} hint="Berdasarkan transaksi hari ini" tone="blue"/></div><section className="surface"><div className="section-heading"><div><h3>Riwayat transaksi</h3><p>100 transaksi penjualan terakhir</p></div></div><div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Tanggal</th><th>Metode</th><th>Total</th><th>Kembalian</th></tr></thead><tbody>{sales.map(s=><tr key={s.id}><td><b>{s.invoice}</b></td><td>{s.customer_name}</td><td>{dateTime(s.created_at)}</td><td><span className="soft-tag">{s.payment_method}</span></td><td><b>{money(s.total)}</b></td><td>{money(s.change)}</td></tr>)}</tbody></table>{!sales.length&&<Empty text="Belum ada transaksi penjualan."/>}</div></section></div>}
 
-      {tab==="locations"&&<div className="page-content"><div className="page-intro"><div><h2>Lokasi penyimpanan</h2><p>Atur gudang, rak, lorong, dan area penyimpanan barang.</p></div></div><section className="surface"><div className="section-heading"><div><h3>Tambah lokasi baru</h3><p>Gunakan kode lokasi yang mudah ditemukan oleh staf.</p></div></div><form className="inline-form" onSubmit={createLocation}><input required value={locationName} onChange={e=>setLocationName(e.target.value)} placeholder="Contoh: Gudang B2 / Rak Pipa A"/><button className="button button-primary"><Plus size={16}/> Tambah lokasi</button></form></section><div className="location-grid">{locations.map(l=><div className="surface location-card" key={l.id}><div className="location-icon"><Building2 size={22}/></div><div><b>{l.name}</b><small>{l.description||"Area penyimpanan toko"}</small></div><span className="location-id">#{String(l.id).padStart(3,"0")}</span></div>)}{!locations.length&&<Empty text="Belum ada lokasi penyimpanan."/>}</div></div>}
+      {tab==="users"&&<UserManagement/>}\n\n      {tab==="locations"&&<div className="page-content"><div className="page-intro"><div><h2>Lokasi penyimpanan</h2><p>Atur gudang, rak, lorong, dan area penyimpanan barang.</p></div></div><section className="surface"><div className="section-heading"><div><h3>Tambah lokasi baru</h3><p>Gunakan kode lokasi yang mudah ditemukan oleh staf.</p></div></div><form className="inline-form" onSubmit={createLocation}><input required value={locationName} onChange={e=>setLocationName(e.target.value)} placeholder="Contoh: Gudang B2 / Rak Pipa A"/><button className="button button-primary"><Plus size={16}/> Tambah lokasi</button></form></section><div className="location-grid">{locations.map(l=><div className="surface location-card" key={l.id}><div className="location-icon"><Building2 size={22}/></div><div><b>{l.name}</b><small>{l.description||"Area penyimpanan toko"}</small></div><span className="location-id">#{String(l.id).padStart(3,"0")}</span></div>)}{!locations.length&&<Empty text="Belum ada lokasi penyimpanan."/>}</div></div>}
       <footer className="footer">BangunanOS <span>•</span> Sistem Operasional Toko Bangunan <span>•</span> Data tersimpan di database toko</footer>
     </section>
   </main>;
@@ -253,4 +253,55 @@ function Empty({text}:{text:string}){return <div className="empty-state"><Packag
 function WalletIcon(){return <ArrowUpRight/>;}
 function ProductTable({products,onAdjust,onAdd}:{products:Product[];onAdjust:(p:Product)=>void;onAdd:(p:Product)=>void}){
   return <div className="table-wrap"><table><thead><tr><th>Nama barang</th><th>SKU / Barcode</th><th>Lokasi</th><th>Stok</th><th>Harga jual</th><th>Aksi</th></tr></thead><tbody>{products.map(p=><tr key={p.id}><td><b>{p.name}</b><small className="cell-sub">{p.category||"Umum"} · {p.unit}</small></td><td>{p.sku}<small className="cell-sub mono">{p.barcode}</small></td><td>{p.locations.join(", ")||"Belum diatur"}</td><td><span className={p.stock<=p.min_stock?"stock-low":"stock-ok"}>{p.stock} {p.unit}</span></td><td>{money(p.price)}</td><td><div className="row-actions"><button title="Tambah ke kasir" onClick={()=>onAdd(p)}><ShoppingCart size={15}/></button><button title="Penyesuaian stok" onClick={()=>onAdjust(p)}><Activity size={15}/></button><a title="Cetak barcode" href={API+"/products/"+p.id+"/barcode.svg"} target="_blank" rel="noreferrer"><Barcode size={15}/></a></div></td></tr>)}</tbody></table>{!products.length&&<Empty text="Barang belum tersedia. Tambahkan barang pertama."/>}</div>;
+}
+
+
+function UserManagement(){
+  const [users,setUsers]=useState<any[]>([]);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState("");
+  const [message,setMessage]=useState("");
+  const [username,setUsername]=useState("");
+  const [fullName,setFullName]=useState("");
+  const [password,setPassword]=useState("");
+  const [currentPassword,setCurrentPassword]=useState("");
+  const [newPassword,setNewPassword]=useState("");
+  const [busy,setBusy]=useState(false);
+  async function loadUsers(){
+    setLoading(true);
+    try{setUsers(await request("/auth/users"));setError("");}
+    catch(e){setError(e instanceof Error?e.message:"Gagal memuat pengguna");}
+    finally{setLoading(false);}
+  }
+  useEffect(()=>{void loadUsers();},[]);
+  async function addUser(e:React.FormEvent){
+    e.preventDefault();setBusy(true);setError("");setMessage("");
+    try{await request("/auth/users",{method:"POST",body:JSON.stringify({username,full_name:fullName,password})});setUsername("");setFullName("");setPassword("");setMessage("Akun pengguna berhasil dibuat.");await loadUsers();}
+    catch(e){setError(e instanceof Error?e.message:"Gagal membuat akun");}finally{setBusy(false);}
+  }
+  async function toggleUser(user:any){
+    try{await request("/auth/users/"+user.id,{method:"PATCH",body:JSON.stringify({full_name:user.full_name,is_active:!user.is_active})});setMessage("Status akun diperbarui.");await loadUsers();}
+    catch(e){setError(e instanceof Error?e.message:"Gagal memperbarui akun");}
+  }
+  async function removeUser(user:any){
+    if(!window.confirm("Hapus akun "+user.username+"?"))return;
+    try{await request("/auth/users/"+user.id,{method:"DELETE"});setMessage("Akun berhasil dihapus.");await loadUsers();}
+    catch(e){setError(e instanceof Error?e.message:"Gagal menghapus akun");}
+  }
+  async function changePassword(e:React.FormEvent){
+    e.preventDefault();setBusy(true);setError("");setMessage("");
+    try{await request("/auth/password",{method:"PUT",body:JSON.stringify({current_password:currentPassword,new_password:newPassword})});setCurrentPassword("");setNewPassword("");setMessage("Password berhasil diganti.");}
+    catch(e){setError(e instanceof Error?e.message:"Gagal mengganti password");}finally{setBusy(false);}
+  }
+  return <div className="page-content">
+    <div className="page-intro"><div><h2>Akun & pengguna</h2><p>Kelola akun yang bisa masuk ke dashboard toko.</p></div></div>
+    {error&&<div className="user-alert">{error}</div>}{message&&<div className="user-success">{message}</div>}
+    <section className="surface"><div className="section-heading"><div><h3>Daftar pengguna</h3><p>Pembuatan dan penghapusan akun hanya dapat dilakukan pemilik.</p></div><button className="button button-outline" onClick={()=>void loadUsers()}>Muat ulang</button></div>
+      {loading?<p className="user-muted">Memuat daftar akun...</p>:users.length?<div className="table-wrap"><table><thead><tr><th>Nama</th><th>Username</th><th>Status</th><th>Jenis akun</th><th>Aksi</th></tr></thead><tbody>{users.map(u=><tr key={u.id}><td><b>{u.full_name}</b></td><td>{u.username}</td><td><span className={u.is_active?"stock-ok":"stock-low"}>{u.is_active?"Aktif":"Nonaktif"}</span></td><td>{u.is_owner?"Pemilik":"Pengguna"}</td><td>{u.is_owner?<span className="user-muted">Akun utama</span>:<div className="row-actions"><button onClick={()=>void toggleUser(u)} title={u.is_active?"Nonaktifkan":"Aktifkan"}>{u.is_active?"⏸":"▶"}</button><button onClick={()=>void removeUser(u)} title="Hapus akun">×</button></div>}</td></tr>)}</tbody></table></div>:<p className="user-muted">Belum ada data pengguna atau akun Anda bukan pemilik.</p>}
+    </section>
+    <div className="user-form-grid">
+      <section className="surface"><div className="section-heading"><div><h3>Tambah pengguna</h3><p>Buat username dan password untuk karyawan.</p></div></div><form onSubmit={addUser}><Field label="Nama lengkap"><input required value={fullName} onChange={e=>setFullName(e.target.value)} placeholder="Nama karyawan"/></Field><Field label="Username"><input required minLength={3} value={username} onChange={e=>setUsername(e.target.value)} placeholder="contoh: kasir01"/></Field><Field label="Password awal (min. 8 karakter)"><input required minLength={8} type="password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Buat password"/></Field><button className="button button-primary" disabled={busy}>Buat akun pengguna</button></form></section>
+      <section className="surface"><div className="section-heading"><div><h3>Ganti password saya</h3><p>Gunakan password baru minimal 8 karakter.</p></div></div><form onSubmit={changePassword}><Field label="Password saat ini"><input required type="password" value={currentPassword} onChange={e=>setCurrentPassword(e.target.value)}/></Field><Field label="Password baru"><input required minLength={8} type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)}/></Field><button className="button button-primary" disabled={busy}>Simpan password baru</button></form></section>
+    </div>
+  </div>;
 }
