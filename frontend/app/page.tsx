@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BrowserMultiFormatReader } from "@zxing/browser";
+import { BrowserMultiFormatReader, BrowserQRCodeSvgWriter, type IScannerControls } from "@zxing/browser";
+import { BarcodeFormat, DecodeHintType } from "@zxing/library";
 import { useAuthProfile } from "./auth-profile-context";
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Barcode, Boxes,
@@ -9,20 +10,22 @@ import {
   Package, Plus, Printer, RefreshCw, Search, ShoppingCart, Trash2, Truck, Users, X
 } from "lucide-react";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "/api";
 type Product = { id:number; sku:string; name:string; category:string; unit:string; barcode:string; factory_barcode?:string; stock:number; min_stock:number; price:number; cost:number; created_at:string|null; locations:string[] };
 type Location = { id:number; name:string; description:string };
 type CartItem = { product:Product; quantity:number; cost?:number };
-type Sale = { id:number; invoice:string; customer_name:string; cashier_user_id?:number|null; cashier_name?:string|null; subtotal:number; discount:number; total:number; paid:number; change:number; payment_method:string; status:string; cancel_reason:string; created_at:string; items:{product_name:string;quantity:number;price:number;line_total:number}[] };
+type Sale = { id:number; invoice:string; customer_name:string; cashier_user_id?:number|null; cashier_name?:string|null; subtotal:number; discount:number; total:number; paid:number; change:number; balance:number; payment_method:string; status:string; cancel_reason:string; created_at:string; items:{product_name:string;quantity:number;price:number;line_total:number}[] };
 type Purchase = { id:number; invoice:string; supplier_name:string; total:number; paid_amount:number; debt:number; payment_status:string; note:string; created_at:string; items:{product_id:number;product_name:string;quantity:number;cost:number;line_total:number}[] };
-type Stats = { products:number; locations:number; low_stock:number; total_units:number; revenue_today:number; transactions_today:number; sales_count:number; supplier_debt:number; recent_sales:Sale[] };
+type Stats = { products:number; locations:number; low_stock:number; total_units:number; revenue_today:number; transactions_today:number; sales_count:number; supplier_debt:number; weekly_best_seller:{name:string;quantity:number}|null; recent_sales:Sale[] };
 type DaySummary = { transaction_count:number; revenue:number; gross_profit:number; expenses:number; net_profit:number };
 type DayDetails = DaySummary & { date:string; sales:Sale[] };
-type Tab = "overview"|"products"|"pos"|"purchases"|"movements"|"reports"|"debt"|"finance"|"locations"|"users";
+type Tab = "overview"|"products"|"pos"|"purchases"|"movements"|"reports"|"debt"|"customer-debt"|"finance"|"locations"|"users"|"reset-data";
 const money = (n:number) => "Rp " + (n||0).toLocaleString("id-ID");
 const dateTime = (s:string) => s ? new Date(s).toLocaleString("id-ID",{dateStyle:"medium",timeStyle:"short"}) : "-";
 const weekdayDate = (s:string|null) => s ? new Date(s).toLocaleDateString("id-ID",{weekday:"long",day:"numeric",month:"long",year:"numeric"}) : "-";
 const dateKey = (d:Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const salePaymentStatus = (sale:Sale) => sale.status==="cancelled" ? "Dibatalkan" : sale.balance>0 ? (sale.paid>0 ? "Sebagian" : "Belum lunas") : "Lunas";
+const salePaymentTone = (sale:Sale) => sale.status==="cancelled"||sale.balance>0 ? "stock-low" : "stock-ok";
 
 async function request(path:string, options?:RequestInit) {
   const token = typeof window !== "undefined" ? localStorage.getItem("toko_access_token") : null;
@@ -30,6 +33,16 @@ async function request(path:string, options?:RequestInit) {
   const data = await response.json().catch(()=>({detail:"Respons server tidak valid"}));
   if (!response.ok) throw new Error(data.detail || "Permintaan gagal");
   return data;
+}
+
+async function requestReport(path:string) {
+  const token=localStorage.getItem("toko_access_token");
+  const response=await fetch(API+path,{headers:token?{Authorization:"Bearer "+token}:{}});
+  if(!response.ok){
+    const data=await response.json().catch(()=>({detail:"Permintaan laporan gagal"}));
+    throw new Error(typeof data.detail==="string"?data.detail:"Permintaan laporan gagal");
+  }
+  return response;
 }
 
 export default function Home() {
@@ -40,7 +53,7 @@ export default function Home() {
   const [sales,setSales] = useState<Sale[]>([]);
   const [purchases,setPurchases] = useState<Purchase[]>([]);
   const [movements,setMovements] = useState<any[]>([]);
-  const [stats,setStats] = useState<Stats>({products:0,locations:0,low_stock:0,total_units:0,revenue_today:0,transactions_today:0,sales_count:0,supplier_debt:0,recent_sales:[]});
+  const [stats,setStats] = useState<Stats>({products:0,locations:0,low_stock:0,total_units:0,revenue_today:0,transactions_today:0,sales_count:0,supplier_debt:0,weekly_best_seller:null,recent_sales:[]});
   const [search,setSearch] = useState("");
   const [notice,setNotice] = useState("");
   const [error,setError] = useState("");
@@ -49,11 +62,15 @@ export default function Home() {
   const [camera,setCamera] = useState(false);
   const [scanCode,setScanCode] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
+  const scannerControlsRef = useRef<IScannerControls|null>(null);
+  const scannerCancelledRef = useRef(false);
+  const scannerCompleteRef = useRef(false);
 
   const [form,setForm] = useState({name:"",sku:"",category:"",unit:"pcs",stock:"0",min_stock:"0",price:"0",cost:"0",barcode:"",factory_barcode:"",location_id:""});
   const [locationName,setLocationName] = useState("");
   const [cart,setCart] = useState<CartItem[]>([]);
   const [customer,setCustomer] = useState("");
+  const [checkoutMode,setCheckoutMode] = useState<"sale"|"debt"|"request">("sale");
   const [discount,setDiscount] = useState("0");
   const [paid,setPaid] = useState("");
   const [payment,setPayment] = useState("Tunai");
@@ -66,6 +83,7 @@ export default function Home() {
   const [lastSale,setLastSale] = useState<Sale|null>(null);
   const [report,setReport] = useState<any>(null);
   const [supplierDebt,setSupplierDebt] = useState<{total:number;items:Purchase[]}>({total:0,items:[]});
+  const [customerDebt,setCustomerDebt] = useState<{total:number;items:Sale[]}>({total:0,items:[]});
   const [expenses,setExpenses] = useState<any[]>([]);
   const [expenseCategory,setExpenseCategory]=useState("Operasional");
   const [expenseDescription,setExpenseDescription]=useState("");
@@ -75,6 +93,13 @@ export default function Home() {
   const [calendarDays,setCalendarDays]=useState<Record<string,DaySummary>>({});
   const [dayDetails,setDayDetails]=useState<DayDetails|null>(null);
   const [calendarError,setCalendarError]=useState("");
+
+  const stopCamera=useCallback(()=>{
+    scannerCancelledRef.current=true;
+    scannerControlsRef.current?.stop();
+    scannerControlsRef.current=null;
+    setCamera(false);
+  },[]);
 
   const load = useCallback(async () => {
     try {
@@ -86,15 +111,17 @@ export default function Home() {
         setProducts(p); setStats(s); setError("");
         return;
       }
-      const [p,l,s,sa,pu,m,r,d,e] = await Promise.all([
+      const [p,l,s,sa,pu,m,r,d,cd,e] = await Promise.all([
         request("/products?search="+encodeURIComponent(search)), request("/locations"), request("/dashboard"),
-        request("/sales"), request("/purchases"), request("/stock-movements"), request("/reports"), request("/supplier-debt"), request("/expenses")
+        request("/sales"), request("/purchases"), request("/stock-movements"), request("/reports"), request("/supplier-debt"), request("/customer-debts"), request("/expenses")
       ]);
-      setProducts(p); setLocations(l); setStats(s); setSales(sa); setPurchases(pu); setMovements(m); setReport(r); setSupplierDebt(d); setExpenses(e);
+      setProducts(p); setLocations(l); setStats(s); setSales(sa); setPurchases(pu); setMovements(m); setReport(r); setSupplierDebt(d); setCustomerDebt(cd); setExpenses(e);
       setError("");
     } catch(e) { setError(e instanceof Error?e.message:"Backend belum tersambung. Jalankan FastAPI di port 8000."); }
   },[search,user.is_owner]);
   useEffect(()=>{ void load(); },[load]);
+  useEffect(()=>()=>{scannerCancelledRef.current=true;scannerControlsRef.current?.stop();scannerControlsRef.current=null;},[]);
+  useEffect(()=>{if(tab!=="pos"&&camera)stopCamera();},[tab,camera,stopCamera]);
   useEffect(()=>{
     if(localStorage.getItem("toko_sidebar_collapsed")==="true")setSidebarCollapsed(true);
   },[]);
@@ -140,6 +167,7 @@ export default function Home() {
   const total = Math.max(0,subtotal-discountValue);
   const paidValue = Math.max(0,Number(paid)||0);
   const change = Math.max(0,paidValue-total);
+  const totalExpenses = expenses.reduce((sum,x)=>sum+(Number(x.amount)||0),0);
 
   const flash=useCallback((message:string,isError=false)=>{ setNotice(message); setError(isError?message:""); window.setTimeout(()=>setNotice(""),4500); },[]);
   function addToCart(product:Product){
@@ -170,24 +198,63 @@ export default function Home() {
     catch(e){flash(e instanceof Error?e.message:"Barcode tidak ditemukan",true);}
   }
   async function startCamera(){
-    // Beri waktu React memasang elemen video sebelum kamera diinisialisasi.
+    scannerControlsRef.current?.stop();
+    scannerControlsRef.current=null;
+    scannerCancelledRef.current=false;
+    scannerCompleteRef.current=false;
     setCamera(true);
     window.setTimeout(async()=>{
-      if(!videoRef.current)return;
+      const video=videoRef.current;
+      if(!video||scannerCancelledRef.current)return;
       try{
-        const reader=new BrowserMultiFormatReader();
-        const result=await reader.decodeOnceFromVideoDevice(undefined,videoRef.current);
-        await lookup(result.getText()); setCamera(false);
-      }catch{setCamera(false);flash("Kamera gagal dibuka. Izinkan akses kamera dan gunakan HTTPS/localhost.",true);}
+        const hints=new Map<DecodeHintType,boolean|BarcodeFormat[]>([
+          [DecodeHintType.POSSIBLE_FORMATS,[BarcodeFormat.CODE_128,BarcodeFormat.EAN_13,BarcodeFormat.EAN_8,BarcodeFormat.UPC_A,BarcodeFormat.UPC_E,BarcodeFormat.CODE_39,BarcodeFormat.ITF,BarcodeFormat.QR_CODE]],
+          [DecodeHintType.TRY_HARDER,true],
+        ]);
+        const reader=new BrowserMultiFormatReader(hints);
+        const controls=await reader.decodeFromConstraints({
+          audio:false,
+          video:{
+            facingMode:{ideal:"environment"},
+            width:{ideal:1920},
+            height:{ideal:1080},
+          },
+        },video,(result,_error,activeControls)=>{
+          if(!result||scannerCancelledRef.current||scannerCompleteRef.current)return;
+          scannerCompleteRef.current=true;
+          activeControls.stop();
+          scannerControlsRef.current=null;
+          setCamera(false);
+          void lookup(result.getText());
+        });
+        if(scannerCancelledRef.current||scannerCompleteRef.current)controls.stop();
+        else scannerControlsRef.current=controls;
+      }catch(e){
+        if(scannerCancelledRef.current)return;
+        stopCamera();
+        const message=e instanceof Error&&e.name==="NotAllowedError"
+          ?"Izin kamera ditolak. Aktifkan izin kamera di browser."
+          :"Kamera gagal dibuka. Pastikan kamera tidak dipakai aplikasi lain dan gunakan HTTPS/localhost.";
+        flash(message,true);
+      }
     },180);
   }
   async function checkout(){
     if(!cart.length)return flash("Keranjang masih kosong",true);
-    if(paidValue<total)return flash("Uang pembayaran masih kurang",true);
+    if(checkoutMode==="debt"&&!customer.trim())return flash("Nama pelanggan wajib diisi untuk transaksi hutang",true);
+    if(checkoutMode==="sale"&&paidValue<total)return flash("Uang pembayaran masih kurang",true);
+    if(checkoutMode==="debt"&&paidValue>total)return flash("Pembayaran awal melebihi total transaksi",true);
     setBusy(true);
     try{
-      const sale=await request("/sales",{method:"POST",body:JSON.stringify({customer_name:customer||"Pelanggan umum",discount:discountValue,paid:paidValue,payment_method:payment,items:cart.map(x=>({product_id:x.product.id,quantity:x.quantity}))})});
-      setLastSale(sale);setCart([]);setCustomer("");setDiscount("0");setPaid("");flash("Transaksi berhasil. "+sale.invoice);await load();
+      if(checkoutMode==="request"){
+        const result=await request("/cashier/requests",{method:"POST",body:JSON.stringify({customer_name:customer.trim()||"Pelanggan umum",items:cart.map(x=>({product_id:x.product.id,quantity:x.quantity}))})});
+        setCart([]);setCustomer("");setCheckoutMode("sale");setDiscount("0");setPaid("");setLastSale(null);
+        flash(result.message||"Barang diminta dicatat sebagai pengeluaran dan stok dikurangi");
+        await load();
+        return;
+      }
+      const sale=await request("/sales",{method:"POST",body:JSON.stringify({customer_name:customer.trim()||"Pelanggan umum",discount:discountValue,paid:paidValue,payment_method:checkoutMode==="debt"?"Hutang":payment,items:cart.map(x=>({product_id:x.product.id,quantity:x.quantity}))})});
+      setLastSale(sale);setCart([]);setCustomer("");setCheckoutMode("sale");setDiscount("0");setPaid("");flash(checkoutMode==="debt"?"Piutang pelanggan dicatat. "+sale.invoice:"Transaksi berhasil. "+sale.invoice);await load();
     }catch(e){flash(e instanceof Error?e.message:"Transaksi gagal",true);}finally{setBusy(false);}
   }
   function addPurchaseItem(){
@@ -227,7 +294,7 @@ export default function Home() {
     const category=window.prompt("Kategori",p.category||""); if(category===null)return;
     const priceRaw=window.prompt("Harga jual",String(p.price)); if(priceRaw===null)return;
     const costRaw=window.prompt("Harga modal / beli",String(p.cost||0)); if(costRaw===null)return;
-    const minRaw=window.prompt("Batas minimum stok",String(p.min_stock)); if(minRaw===null)return;
+    const minRaw=window.prompt(`Batas minimum stok untuk ${p.name} saja`,String(p.min_stock)); if(minRaw===null)return;
     const barcode=window.prompt("Barcode",p.barcode); if(barcode===null)return;
     const price=Number(priceRaw),cost=Number(costRaw),min_stock=Number(minRaw);
     if(!name.trim()||!sku.trim()||!barcode.trim()||!Number.isFinite(price)||!Number.isFinite(cost)||!Number.isInteger(min_stock))return flash("Data barang tidak valid",true);
@@ -250,15 +317,45 @@ export default function Home() {
   function printLabel(p:Product){
     const win=window.open("", "_blank","width=420,height=520");
     if(!win)return;
-    win.document.write(`<html><head><title>Label ${p.name}</title><style>@page{size:58mm auto;margin:2mm}body{width:54mm;margin:0;font-family:Arial;text-align:center}.label{border:1px dashed #777;padding:3mm 1mm;margin-bottom:2mm}.name{font-size:11px;font-weight:bold}.price{font-size:15px;font-weight:bold;margin-top:3mm}.barcode{width:50mm;height:18mm;object-fit:contain}@media print{body{width:54mm}}</style></head><body><div class="label"><div class="name">${p.name.replace(/</g,"&lt;")}</div><img class="barcode" src="${API}/products/${p.id}/barcode.svg"><div class="price">${money(p.price)}</div></div><script>onload=()=>print()</script></body></html>`);
+    const qrSvg=new BrowserQRCodeSvgWriter().write(p.barcode,240,240);
+    const qrSource="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(new XMLSerializer().serializeToString(qrSvg));
+    const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]||char));
+    const name=escapeHtml(p.name),barcode=escapeHtml(p.barcode);
+    win.document.write(`<html><head><title>Label ${name}</title><style>@page{size:58mm auto;margin:2mm}body{width:54mm;margin:0;font-family:Arial;text-align:center}.label{border:1px dashed #777;padding:3mm 1mm;margin-bottom:2mm}.name{font-size:11px;font-weight:bold}.price{font-size:15px;font-weight:bold;margin-top:3mm}.code-kind{font-size:7px;margin:2mm 0 1mm}.barcode{width:50mm;height:18mm;object-fit:contain}.code-value{font-size:7px;letter-spacing:.5px}.qr{display:block;width:20mm;height:20mm;object-fit:contain;margin:1mm auto}@media print{body{width:54mm}}</style></head><body><div class="label"><div class="name">${name}</div><div class="code-kind">Barcode 1D</div><img class="barcode" src="${API}/products/${p.id}/barcode.svg"><div class="code-value">${barcode}</div><div class="code-kind">QR Code</div><img class="qr" src="${qrSource}" alt="QR code ${barcode}"><div class="price">${money(p.price)}</div></div><script>onload=()=>print()</script></body></html>`);
     win.document.close();
   }
   function printReceipt(s:Sale){
     const win=window.open("", "_blank","width=420,height=650");
     if(!win)return;
     const rows=s.items.map(i=>`<div class="row"><span>${i.quantity}x ${i.product_name}</span><b>${money(i.line_total)}</b></div>`).join("");
-    win.document.write(`<html><head><title>${s.invoice}</title><style>@page{size:58mm auto;margin:3mm}body{width:52mm;margin:0;font-family:'Courier New',monospace;font-size:10px}.center{text-align:center}.name{font-size:16px;font-weight:bold}.line{border-top:1px dashed #000;margin:6px 0}.row{display:flex;justify-content:space-between;gap:6px;margin:3px 0}.row span{max-width:34mm}.total{font-size:13px;font-weight:bold}@media print{button{display:none}}</style></head><body><div class="center"><div class="name">BANGUN JAYA ABADI</div><small>Struk belanja</small></div><div class="line"></div><div>${dateTime(s.created_at)}</div><div>${s.invoice}</div><div>Pelanggan: ${s.customer_name}</div><div class="line"></div>${rows}<div class="line"></div><div class="row"><span>Subtotal</span><b>${money(s.subtotal)}</b></div><div class="row"><span>Diskon</span><b>${money(s.discount)}</b></div><div class="row total"><span>Total</span><b>${money(s.total)}</b></div><div class="row"><span>Bayar</span><b>${money(s.paid)}</b></div><div class="row"><span>Kembali</span><b>${money(s.change)}</b></div><div class="line"></div><div class="center">Terima kasih<br/>Barang yang sudah dibeli tidak dapat dikembalikan</div><script>onload=()=>print()</script></body></html>`);
+    win.document.write(`<html><head><title>${s.invoice}</title><style>@page{size:58mm auto;margin:3mm}body{width:52mm;margin:0;font-family:'Courier New',monospace;font-size:10px}.center{text-align:center}.name{font-size:16px;font-weight:bold}.line{border-top:1px dashed #000;margin:6px 0}.row{display:flex;justify-content:space-between;gap:6px;margin:3px 0}.row span{max-width:34mm}.total{font-size:13px;font-weight:bold}@media print{button{display:none}}</style></head><body><div class="center"><div class="name">UD. BANGUN JAYA</div><small>Jual: kayu, semen, pasir & bahan bangunan</small><div>Jl. Atletik (depan) SDN Tasikmadu II</div><div>Telp: 0898-0535-906</div></div><div class="line"></div><div>${dateTime(s.created_at)}</div><div>${s.invoice}</div><div>Pelanggan: ${s.customer_name}</div><div class="line"></div>${rows}<div class="line"></div><div class="row"><span>Subtotal</span><b>${money(s.subtotal)}</b></div><div class="row"><span>Diskon</span><b>${money(s.discount)}</b></div><div class="row total"><span>Total</span><b>${money(s.total)}</b></div><div class="row"><span>Bayar</span><b>${money(s.paid)}</b></div><div class="row"><span>Kembali</span><b>${money(s.change)}</b></div>${s.payment_method==="Hutang"?`<div class="row"><span>Sisa hutang</span><b>${money(s.balance)}</b></div>`:""}<div class="line"></div><div class="center">Terima kasih<br/>Barang yang sudah dibeli tidak dapat dikembalikan</div><script>onload=()=>print()</script></body></html>`);
     win.document.close();
+  }
+  async function downloadSalesReport(){
+    try{
+      const response=await requestReport("/reports/export.csv");
+      const url=URL.createObjectURL(await response.blob());
+      const link=document.createElement("a");
+      link.href=url;
+      link.download="laporan-transaksi.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){flash(e instanceof Error?e.message:"Gagal mengunduh laporan",true);}
+  }
+  async function printReport(){
+    const win=window.open("","_blank");
+    if(!win)return flash("Izinkan pop-up untuk membuka laporan PDF",true);
+    try{
+      const response=await requestReport("/reports/print");
+      win.document.open();
+      win.document.write(await response.text());
+      win.document.close();
+    }catch(e){
+      win.close();
+      flash(e instanceof Error?e.message:"Gagal membuka laporan",true);
+    }
   }
   async function cancelSale(s:Sale){
     if(s.status==="cancelled")return;
@@ -279,6 +376,20 @@ export default function Home() {
     try{await request("/expenses",{method:"POST",body:JSON.stringify({category:expenseCategory,description:expenseDescription,amount})});setExpenseDescription("");setExpenseAmount("");flash("Pengeluaran operasional tersimpan");await load();}
     catch(err){flash(err instanceof Error?err.message:"Gagal menyimpan pengeluaran",true);}
   }
+  async function resetAllData(){
+    if(!window.confirm("Semua data usaha, termasuk barang, transaksi, stok, utang, piutang, dan pengeluaran akan dihapus. Akun pengguna tetap disimpan. Lanjutkan?"))return;
+    const confirmation=window.prompt('Untuk konfirmasi, ketik "RESET DATA".');
+    if(confirmation===null)return;
+    if(confirmation.trim()!=="RESET DATA")return flash("Konfirmasi tidak sesuai. Data tidak diubah.",true);
+    setBusy(true);
+    try{
+      const result=await request("/admin/reset-data",{method:"POST",body:JSON.stringify({confirmation:"RESET DATA"})});
+      await load();
+      setTab("overview");
+      flash(result.message||"Semua data usaha berhasil direset. Akun tetap tersimpan.");
+    }catch(e){flash(e instanceof Error?e.message:"Gagal mereset data",true);}
+    finally{setBusy(false);}
+  }
   async function paySupplier(p:Purchase){
     const raw=window.prompt("Nominal pembayaran untuk "+p.invoice+" (sisa "+money(p.debt)+")");
     if(raw===null)return;
@@ -287,6 +398,15 @@ export default function Home() {
     if(amount>p.debt)return flash("Pembayaran tidak boleh melebihi sisa utang "+money(p.debt),true);
     try{await request("/purchases/"+p.id+"/payment",{method:"POST",body:JSON.stringify({amount})});flash("Pembayaran utang supplier tersimpan");await load();}
     catch(e){flash(e instanceof Error?e.message:"Gagal mencatat pembayaran",true);}
+  }
+  async function payCustomerDebt(s:Sale){
+    const raw=window.prompt("Nominal pembayaran untuk "+s.invoice+" (sisa "+money(s.balance)+")");
+    if(raw===null)return;
+    const amount=Number(raw);
+    if(!Number.isFinite(amount)||amount<=0)return flash("Nominal pembayaran tidak valid",true);
+    if(amount>s.balance)return flash("Pembayaran tidak boleh melebihi sisa piutang "+money(s.balance),true);
+    try{await request("/sales/"+s.id+"/payment",{method:"POST",body:JSON.stringify({amount})});flash("Pembayaran piutang pelanggan tersimpan");await load();}
+    catch(e){flash(e instanceof Error?e.message:"Gagal mencatat pembayaran piutang",true);}
   }
   async function deletePurchaseHistory(p:Purchase){
     if(!window.confirm(`Hapus riwayat barang masuk ${p.invoice}? Stok dan utang supplier tidak berubah.`))return;
@@ -310,14 +430,14 @@ export default function Home() {
   const nav:{id:Tab;label:string;icon:any}[]=[
     {id:"overview",label:"Dashboard",icon:LayoutDashboard},{id:"pos",label:"Kasir",icon:ShoppingCart},
     {id:"products",label:"Persediaan",icon:Package},{id:"purchases",label:"Barang masuk",icon:Truck},
-    {id:"movements",label:"Mutasi stok",icon:Activity},{id:"reports",label:"Laporan",icon:ClipboardList},{id:"debt",label:"Utang supplier",icon:Building2},{id:"finance",label:"Keuangan",icon:WalletIcon},
-    {id:"locations",label:"Lokasi gudang",icon:MapPin},{id:"users",label:"Akun & pengguna",icon:Users}
+    {id:"movements",label:"Mutasi stok",icon:Activity},{id:"reports",label:"Laporan",icon:ClipboardList},{id:"debt",label:"Utang supplier",icon:Building2},{id:"customer-debt",label:"Piutang pelanggan",icon:WalletIcon},{id:"finance",label:"Keuangan",icon:WalletIcon},
+    {id:"locations",label:"Lokasi gudang",icon:MapPin},{id:"users",label:"Akun & pengguna",icon:Users},{id:"reset-data",label:"Reset semua data",icon:Trash2}
   ];
   const visibleNav=user.is_owner?nav:nav.filter(item=>item.id==="overview"||item.id==="pos");
 
   return <main className={`app-shell${sidebarCollapsed?" sidebar-collapsed":""}`}>
     <aside className="sidebar">
-      <div className="brand"><div className="brand-copy"><b>Bangun Jaya Abadi</b><small>STORE MANAGEMENT</small></div><button type="button" className="sidebar-toggle" onClick={toggleSidebar} title={sidebarCollapsed?"Buka menu":"Tutup menu"} aria-label={sidebarCollapsed?"Buka menu":"Tutup menu"}>{sidebarCollapsed?<ChevronRight size={17}/>:<ChevronLeft size={17}/>}</button></div>
+      <div className="brand"><div className="brand-copy"><b>Bangun Jaya Abadi</b><small> COMAPANY MANAGEMENT</small></div><button type="button" className="sidebar-toggle" onClick={toggleSidebar} title={sidebarCollapsed?"Buka menu":"Tutup menu"} aria-label={sidebarCollapsed?"Buka menu":"Tutup menu"}>{sidebarCollapsed?<ChevronRight size={17}/>:<ChevronLeft size={17}/>}</button></div>
       <div className="side-label">MENU UTAMA</div>
       <nav>{visibleNav.map(item=>{const Icon=item.icon;return <button key={item.id} className={tab===item.id?"nav-item active":"nav-item"} onClick={()=>setTab(item.id)}><Icon size={18}/><span>{item.label}</span>{tab===item.id&&<ChevronRight size={15}/>}</button>;})}</nav>
       <div className="sidebar-bottom"><div className="online-dot"/> Sistem lokal aktif <small>Versi operasional 1.0</small></div>
@@ -327,17 +447,19 @@ export default function Home() {
       {error&&<div className="alert error"><AlertTriangle size={17}/>{error}<button onClick={()=>void load()}>Coba lagi</button></div>}
       {notice&&!error&&<div className="toast"><Check size={17}/>{notice}</div>}
 
+      {tab==="customer-debt"&&<div className="page-content"><div className="page-intro"><div><h2>Piutang pelanggan</h2><p>Transaksi hutang yang belum lunas. Catat pembayaran sebagian atau pelunasan.</p></div><span className="count-badge">Sisa piutang {money(customerDebt.total)}</span></div><section className="surface"><div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Barang</th><th>Tanggal</th><th>Total</th><th>Dibayar</th><th>Sisa piutang</th><th>Aksi</th></tr></thead><tbody>{customerDebt.items.map(s=><tr key={s.id}><td><b>{s.invoice}</b><small className="cell-sub">{s.paid>0?"Sebagian":"Belum dibayar"}</small></td><td>{s.customer_name}</td><td>{s.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")}</td><td>{dateTime(s.created_at)}</td><td>{money(s.total)}</td><td>{money(s.paid)}</td><td><b>{money(s.balance)}</b></td><td><button className="button button-outline" onClick={()=>void payCustomerDebt(s)}>Catat pembayaran</button></td></tr>)}</tbody></table>{!customerDebt.items.length&&<Empty text="Tidak ada piutang pelanggan yang belum lunas."/>}</div></section></div>}
+
       {tab==="overview"&&<div className="page-content">
         <section className="welcome"><div><span className="welcome-kicker">PUSAT KENDALI TOKO</span><h2>Semua operasional,<br/>dalam satu kendali.</h2><p>Pantau penjualan, persediaan, dan pergerakan barang toko Anda.</p><button className="button button-light" onClick={()=>setTab("pos")}><ShoppingCart size={16}/> Buka kasir <ArrowUpRight size={15}/></button></div><div className="welcome-art"><div className="art-circle"/><Boxes size={112} strokeWidth={1.15}/><span>INVENTORY<br/>CONTROL</span></div></section>
         <div className="metric-grid">
           <Metric icon={<Package/>} label="Jenis barang aktif" value={stats.products.toLocaleString("id-ID")} hint="Total katalog" tone="green"/>
           <Metric icon={<WalletIcon/>} label="Penjualan hari ini" value={money(stats.revenue_today)} hint={stats.transactions_today+" transaksi hari ini"} tone="blue"/>
-          <Metric icon={<Boxes/>} label="Total unit stok" value={stats.total_units.toLocaleString("id-ID")} hint="Di seluruh lokasi" tone="violet"/>
-          <Metric icon={<AlertTriangle/>} label="Stok perlu perhatian" value={stats.low_stock.toLocaleString("id-ID")} hint="Mencapai batas minimum" tone="orange"/>
+          <Metric icon={<Boxes/>} label="Barang terlaris minggu ini" value={stats.weekly_best_seller?.name||"Belum ada"} hint={stats.weekly_best_seller?`${stats.weekly_best_seller.quantity.toLocaleString("id-ID")} unit terjual`:"Belum ada penjualan minggu ini"} tone="violet" title={stats.weekly_best_seller?.name}/>
+          <Metric icon={<AlertTriangle/>} label="Stok perlu perhatian" value={stats.low_stock.toLocaleString("id-ID")} hint="Stok ≤ batas minimum per barang" tone="orange"/>
         </div>
         <div className="dashboard-grid">
           <section className="surface"><div className="section-heading"><div><h3>Transaksi terbaru</h3><p>Aktivitas penjualan terakhir</p></div>{user.is_owner&&<button className="text-button" onClick={()=>setTab("reports")}>Lihat semua <ChevronRight size={15}/></button>}</div>
-            {stats.recent_sales.length?<div className="activity-list">{stats.recent_sales.map(s=><div className="activity-row" key={s.id}><div className="activity-icon"><ShoppingCart size={17}/></div><div className="activity-main"><b>{s.invoice}</b><small>{s.customer_name} · Kasir: {s.cashier_name||"Belum tercatat"} · {dateTime(s.created_at)}</small></div><strong>{money(s.total)}</strong><span className="status-paid">Lunas</span></div>)}</div>:<Empty text="Belum ada transaksi penjualan."/>}
+            {stats.recent_sales.length?<div className="activity-list">{stats.recent_sales.map(s=><div className="activity-row" key={s.id}><div className="activity-icon"><ShoppingCart size={17}/></div><div className="activity-main"><b>{s.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")||"Barang tidak tersedia"}</b><small>{s.invoice} · {s.customer_name} · Kasir: {s.cashier_name||"Belum tercatat"} · {dateTime(s.created_at)}</small></div><strong>{money(s.total)}</strong><span className={salePaymentTone(s)}>{salePaymentStatus(s)}</span></div>)}</div>:<Empty text="Belum ada transaksi penjualan."/>}
           </section>
           <section className="surface"><div className="section-heading"><div><h3>Perlu restok</h3><p>Barang pada batas minimum</p></div><span className="count-badge">{lowStock.length} barang</span></div>
             {lowStock.slice(0,6).map(p=><div className="stock-alert-row" key={p.id}><div><b>{p.name}</b><small>{p.sku}</small></div><span className="stock-number">{p.stock} / {p.min_stock} {p.unit}</span></div>)}
@@ -375,9 +497,10 @@ export default function Home() {
             <Metric icon={<WalletIcon/>} label="Omzet hari itu" value={money(dayDetails.revenue)} hint="Transaksi selesai" tone="blue"/>
             <Metric icon={<ArrowUpRight/>} label="Laba kotor" value={money(dayDetails.gross_profit)} hint="Omzet dikurangi modal barang terjual" tone="green"/>
             <Metric icon={<ArrowDownToLine/>} label="Beban operasional" value={money(dayDetails.expenses)} hint="Pengeluaran pada tanggal ini" tone="orange"/>
-            <Metric icon={<WalletIcon/>} label="Laba bersih" value={money(dayDetails.net_profit)} hint="Laba kotor dikurangi beban" tone="violet"/>
+            <Metric icon={<WalletIcon/>} label="Total piutang pelanggan" value={money(customerDebt.total)} hint="Sisa piutang yang belum lunas" tone="orange"/>
+            <Metric icon={<Building2/>} label="Total utang supplier" value={money(supplierDebt.total)} hint="Sisa pembayaran pembelian" tone="orange"/>
           </div>}
-          {dayDetails?.sales.length?<div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Barang</th><th>Status</th><th>Omzet</th></tr></thead><tbody>{dayDetails.sales.map(s=><tr key={s.id}><td><b>{s.invoice}</b></td><td>{s.customer_name}</td><td>{s.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")}</td><td><span className={s.status==="cancelled"?"stock-low":"stock-ok"}>{s.status==="cancelled"?"Dibatalkan":"Lunas"}</span></td><td><b>{money(s.total)}</b></td></tr>)}</tbody></table></div>:dayDetails&&<Empty text="Tidak ada transaksi pada tanggal ini."/>}
+          {dayDetails?.sales.length?<div className="table-wrap"><table><thead><tr><th>Barang dibeli</th><th>Pelanggan</th><th>Status</th><th>Omzet</th></tr></thead><tbody>{dayDetails.sales.map(s=><tr key={s.id}><td><b>{s.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")||"Barang tidak tersedia"}</b><small className="cell-sub">{s.invoice}</small></td><td>{s.customer_name}</td><td><span className={salePaymentTone(s)}>{salePaymentStatus(s)}</span></td><td><b>{money(s.total)}</b></td></tr>)}</tbody></table></div>:dayDetails&&<Empty text="Tidak ada transaksi pada tanggal ini."/>}
         </section></>}
       </div>}
 
@@ -387,14 +510,14 @@ export default function Home() {
           <div className="toolbar"><div className="searchbox"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Cari nama barang, SKU, atau barcode..."/></div><button className="button button-primary" onClick={()=>document.getElementById("product-form")?.scrollIntoView({behavior:"smooth"})}><Plus size={16}/> Tambah barang</button></div>
           <ProductTable products={products} locations={locations} onDelete={deleteProduct} onEdit={editProduct} onLocationChange={updateProductLocation} onPrintLabel={printLabel}/>
         </div>
-        <section className="surface form-surface" id="product-form"><div className="section-heading"><div><h3>Tambah barang baru</h3><p>Barcode internal dibuat otomatis jika dikosongkan.</p></div><span className="form-step">FORM BARANG</span></div>
+        <section className="surface form-surface" id="product-form"><div className="section-heading"><div><h3>Tambah barang baru</h3><p>Jika kode dikosongkan, barcode dibuat otomatis. Label berisi Code 128 dan QR dengan kode yang sama.</p></div><span className="form-step">FORM BARANG</span></div>
           <form onSubmit={addProduct} className="form-grid">
             <Field label="Nama barang"><input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})} placeholder="Contoh: Pipa PVC AW 1/2 inch"/></Field>
             <Field label="SKU / kode internal"><input required value={form.sku} onChange={e=>setForm({...form,sku:e.target.value})} placeholder="PIPA-PVC-001"/></Field>
             <Field label="Kategori"><input value={form.category} onChange={e=>setForm({...form,category:e.target.value})} placeholder="Pipa, semen, cat..."/></Field>
             <Field label="Satuan"><select value={form.unit} onChange={e=>setForm({...form,unit:e.target.value})}>{["pcs","batang","sak","dus","lembar","meter","kg","liter","roll","set"].map(x=><option key={x}>{x}</option>)}</select></Field>
             <Field label="Stok awal"><input type="number" min="0" required value={form.stock} onChange={e=>setForm({...form,stock:e.target.value})}/></Field>
-            <Field label="Batas minimum stok"><input type="number" min="0" value={form.min_stock} onChange={e=>setForm({...form,min_stock:e.target.value})}/></Field>
+            <Field label="Batas minimum stok barang ini"><input type="number" min="0" value={form.min_stock} onChange={e=>setForm({...form,min_stock:e.target.value})}/></Field>
             <Field label="Harga jual (Rp)"><input type="number" min="0" required value={form.price} onChange={e=>setForm({...form,price:e.target.value})}/></Field>
             <Field label="Harga modal / beli (Rp)"><input type="number" min="0" required value={form.cost} onChange={e=>setForm({...form,cost:e.target.value})}/></Field>
             <Field label="Lokasi penyimpanan"><select value={form.location_id} onChange={e=>setForm({...form,location_id:e.target.value})}><option value="">Belum ditentukan</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
@@ -408,20 +531,24 @@ export default function Home() {
       {tab==="pos"&&<div className="page-content">
         <div className="page-intro"><div><h2>Kasir penjualan</h2><p>Pindai barcode atau pilih barang, lalu selesaikan pembayaran.</p></div><span className="live-label"><i/> SIAP MELAYANI</span></div>
         <div className="pos-layout"><section className="surface product-picker"><div className="section-heading"><div><h3>Pilih barang</h3><p>Tambahkan produk ke keranjang transaksi.</p></div></div>
-          <div className="scan-row"><div className="searchbox"><Barcode size={18}/><input value={scanCode} onChange={e=>setScanCode(e.target.value)} onKeyDown={e=>e.key==="Enter"&&void lookup(scanCode)} placeholder="Scan barcode / ketik kode lalu Enter"/></div><button className="button button-outline" onClick={()=>void startCamera()}><Barcode size={16}/> Kamera</button></div>
-          {camera&&<div className="camera-box"><video ref={videoRef}/><button className="icon-btn" onClick={()=>setCamera(false)}><X size={16}/></button></div>}
+          <div className="scan-row"><div className="searchbox"><Barcode size={18}/><input value={scanCode} onChange={e=>setScanCode(e.target.value)} onKeyDown={e=>e.key==="Enter"&&void lookup(scanCode)} placeholder="Scan barcode / ketik kode lalu Enter"/></div><button className="button button-outline" onClick={()=>void startCamera()} disabled={camera}><Barcode size={16}/> Kamera</button></div>
+          {camera&&<div className="camera-box"><video ref={videoRef} autoPlay muted playsInline/><button className="icon-btn" onClick={stopCamera} aria-label="Tutup kamera"><X size={16}/></button><small className="camera-hint">Arahkan barcode agar terlihat jelas dan fokus di kamera.</small></div>}
           <div className="product-grid">{products.map(p=><button key={p.id} className="product-tile" onClick={()=>addToCart(p)} disabled={p.stock<=0}><span className="tile-icon"><Package size={21}/></span><b>{p.name}</b><small>{p.sku} · Stok {p.stock}</small><strong>{money(p.price)}</strong><span className="tile-add"><Plus size={14}/> Tambah</span></button>)}</div>
         </section>
         <section className="surface cart-panel"><div className="section-heading"><div><h3><ShoppingCart size={18}/> Keranjang</h3><p>{cart.reduce((n,x)=>n+x.quantity,0)} item dipilih</p></div><button className="text-button" onClick={()=>setCart([])}>Kosongkan</button></div>
-          <Field label="Nama pelanggan"><input value={customer} onChange={e=>setCustomer(e.target.value)} placeholder="Pelanggan umum"/></Field>
-          <div className="cart-lines">{cart.map(x=><div className="cart-line" key={x.product.id}><div className="cart-product"><b>{x.product.name}</b><small>{money(x.product.price)} / {x.product.unit}</small></div><div className="qty-control"><button onClick={()=>changeCart(x.product.id,x.quantity-1)}>−</button><span>{x.quantity}</span><button onClick={()=>changeCart(x.product.id,x.quantity+1)}>+</button></div><strong>{money(x.product.price*x.quantity)}</strong><button className="remove-btn" onClick={()=>removeCart(x.product.id)}><X size={15}/></button></div>)}
+          <Field label="Jenis transaksi"><select value={checkoutMode} onChange={e=>setCheckoutMode(e.target.value as "sale"|"debt"|"request")}><option value="sale">Penjualan</option><option value="debt">Hutang pelanggan</option><option value="request">Barang diminta (gratis)</option></select></Field>
+          <Field label="Nama pelanggan"><input required={checkoutMode==="debt"} value={customer} onChange={e=>setCustomer(e.target.value)} placeholder={checkoutMode==="debt"?"Wajib diisi untuk piutang":"Pelanggan umum"}/></Field>
+          <div className="cart-lines">{cart.map(x=><div className="cart-line" key={x.product.id}><div className="cart-product"><b>{x.product.name}</b><small>{checkoutMode==="request"?"Barang diberikan gratis":`${money(x.product.price)} / ${x.product.unit}`}</small></div><div className="qty-control"><button onClick={()=>changeCart(x.product.id,x.quantity-1)}>−</button><span>{x.quantity}</span><button onClick={()=>changeCart(x.product.id,x.quantity+1)}>+</button></div><strong>{checkoutMode==="request"?"Gratis":money(x.product.price*x.quantity)}</strong><button className="remove-btn" onClick={()=>removeCart(x.product.id)}><X size={15}/></button></div>)}
             {!cart.length&&<Empty text="Keranjang masih kosong. Pilih barang di sebelah kiri."/>}
           </div>
-          <div className="bill"><div><span>Subtotal</span><b>{money(subtotal)}</b></div><div className="discount-field"><label>Diskon (Rp)</label><input type="number" min="0" max={subtotal} value={discount} onChange={e=>setDiscount(e.target.value)}/></div><div className="bill-total"><span>Total tagihan</span><strong>{money(total)}</strong></div>
-            <Field label="Metode pembayaran"><select value={payment} onChange={e=>setPayment(e.target.value)}><option>Tunai</option><option>Transfer</option><option>QRIS</option><option>Debit</option></select></Field>
-            <Field label="Uang diterima (Rp)"><input type="number" min="0" value={paid} onChange={e=>setPaid(e.target.value)} placeholder="Masukkan nominal pembayaran"/></Field>
-            <div className="change-row"><span>Kembalian</span><b>{money(change)}</b></div>
-            <button className="button button-primary checkout" onClick={()=>void checkout()} disabled={busy||!cart.length||paidValue<total}><Check size={17}/> Proses pembayaran</button>
+          <div className="bill">
+            {checkoutMode==="request"?<><div className="bill-total"><span>Tagihan pelanggan</span><strong>Gratis</strong></div><small className="field-help">Stok akan berkurang dan biaya harga modal dicatat sebagai pengeluaran.</small></>:<>
+              <div><span>Subtotal</span><b>{money(subtotal)}</b></div><div className="discount-field"><label>Diskon (Rp)</label><input type="number" min="0" max={subtotal} value={discount} onChange={e=>setDiscount(e.target.value)}/></div><div className="bill-total"><span>Total tagihan</span><strong>{money(total)}</strong></div>
+              {checkoutMode==="sale"&&<Field label="Metode pembayaran"><select value={payment} onChange={e=>setPayment(e.target.value)}><option>Tunai</option><option>Transfer</option><option>QRIS</option><option>Debit</option></select></Field>}
+              <Field label={checkoutMode==="debt"?"Pembayaran awal (Rp)":"Uang diterima (Rp)"}><input type="number" min="0" max={checkoutMode==="debt"?total:undefined} value={paid} onChange={e=>setPaid(e.target.value)} placeholder={checkoutMode==="debt"?"0 bila belum membayar":"Masukkan nominal pembayaran"}/></Field>
+              {checkoutMode==="debt"?<div className="change-row"><span>Sisa piutang</span><b>{money(Math.max(0,total-paidValue))}</b></div>:<div className="change-row"><span>Kembalian</span><b>{money(change)}</b></div>}
+            </>}
+            <button className="button button-primary checkout" onClick={()=>void checkout()} disabled={busy||!cart.length||(checkoutMode==="sale"&&paidValue<total)||(checkoutMode==="debt"&&paidValue>total)}><Check size={17}/>{checkoutMode==="request"?"Catat barang diminta":checkoutMode==="debt"?"Simpan sebagai hutang":"Proses pembayaran"}</button>
           </div>
         </section></div>
         {lastSale&&<section className="surface receipt"><div><Check size={19}/><b>Transaksi terakhir: {lastSale.invoice}</b><span>{money(lastSale.total)}</span></div><button className="button button-outline" onClick={()=>printReceipt(lastSale)}><Printer size={16}/> Cetak struk</button></section>}
@@ -434,22 +561,24 @@ export default function Home() {
           {purchaseCart.length>0&&<div className="table-wrap"><table><thead><tr><th>Barang</th><th>Qty</th><th>Harga beli</th><th>Total</th><th/></tr></thead><tbody>{purchaseCart.map(x=><tr key={x.product.id}><td>{x.product.name}</td><td>{x.quantity} {x.product.unit}</td><td>{money(x.cost||0)}</td><td>{money((x.cost||0)*x.quantity)}</td><td><button className="remove-btn" onClick={()=>setPurchaseCart(old=>old.filter(y=>y.product.id!==x.product.id))}><X size={15}/></button></td></tr>)}</tbody></table></div>}
           <div className="purchase-footer"><div className="purchase-summary"><div><span>Total pembelian</span><b>{money(purchaseTotal)}</b></div><div><span>Sudah dibayar</span><b>{money(purchasePaidNumber)}</b></div><div><span>Sisa menjadi utang</span><b className={purchaseDebt>0?"debt-value":""}>{money(purchaseDebt)}</b></div></div><button className="button button-primary" disabled={busy||!purchaseCart.length} onClick={()=>void savePurchase()}><ArrowDownToLine size={16}/> Simpan & tambah stok</button></div>
         </section>
-        <section className="surface"><div className="section-heading"><div><h3>Riwayat pembelian</h3><p>100 transaksi terakhir</p></div></div><div className="table-wrap"><table><thead><tr><th>No. transaksi</th><th>Supplier</th><th>Tanggal</th><th>Total</th><th>Aksi</th></tr></thead><tbody>{purchases.map(p=><tr key={p.id}><td><b>{p.invoice}</b></td><td>{p.supplier_name||"-"}</td><td>{dateTime(p.created_at)}</td><td><b>{money(p.total)}</b></td><td><button className="remove-btn" title="Hapus riwayat saja; stok dan utang tidak berubah" onClick={()=>void deletePurchaseHistory(p)}><Trash2 size={16}/></button></td></tr>)}</tbody></table>{!purchases.length&&<Empty text="Belum ada pembelian yang dicatat."/>}</div></section>
+        <section className="surface"><div className="section-heading"><div><h3>Riwayat pembelian</h3><p>100 transaksi terakhir</p></div></div><div className="table-wrap"><table><thead><tr><th>Barang dibeli</th><th>Supplier</th><th>Tanggal</th><th>Total</th><th>Aksi</th></tr></thead><tbody>{purchases.map(p=><tr key={p.id}><td><b>{p.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")||"Barang tidak tersedia"}</b><small className="cell-sub">{p.invoice}</small></td><td>{p.supplier_name||"-"}</td><td>{dateTime(p.created_at)}</td><td><b>{money(p.total)}</b></td><td><button className="remove-btn" title="Hapus riwayat saja; stok dan utang tidak berubah" onClick={()=>void deletePurchaseHistory(p)}><Trash2 size={16}/></button></td></tr>)}</tbody></table>{!purchases.length&&<Empty text="Belum ada pembelian yang dicatat."/>}</div></section>
       </div>}
 
       {tab==="movements"&&<div className="page-content"><div className="page-intro"><div><h2>Mutasi persediaan</h2><p>Jejak barang masuk, penjualan, dan penyesuaian stok.</p></div></div><section className="surface"><div className="table-wrap"><table><thead><tr><th>Waktu</th><th>Nama barang</th><th>Perubahan</th><th>Keterangan</th><th>Aksi</th></tr></thead><tbody>{movements.map(m=><tr key={m.id}><td>{dateTime(m.created_at)}</td><td><b>{m.product_name}</b></td><td><span className={m.change>0?"movement-in":"movement-out"}>{m.change>0?"+":""}{m.change}</span></td><td>{m.note}</td><td><button className="remove-btn" title="Hapus catatan saja; stok tidak berubah" onClick={()=>void deleteMovement(m)}><Trash2 size={16}/></button></td></tr>)}</tbody></table>{!movements.length&&<Empty text="Belum ada aktivitas mutasi stok."/>}</div></section></div>}
 
-      {tab==="reports"&&<div className="page-content"><div className="page-intro"><div><h2>Laporan penjualan</h2><p>Riwayat transaksi, barang laris, dan pembatalan transaksi.</p></div><div className="row-actions"><button className="button button-outline" onClick={()=>{window.open(API+"/reports/export.csv","_blank")}}><ArrowDownToLine size={16}/>Excel</button><button className="button button-primary" onClick={()=>window.open(API+"/reports/print","_blank")}><Printer size={16}/>PDF</button></div></div><div className="metric-grid report-metrics"><Metric icon={<ShoppingCart/>} label="Total transaksi" value={String(sales.length)} hint="Jumlah transaksi yang tampil di bawah" tone="green"/><Metric icon={<WalletIcon/>} label="Omzet hari ini" value={money(stats.revenue_today)} hint="Berdasarkan transaksi hari ini" tone="blue"/></div><section className="surface"><div className="section-heading"><div><h3>Riwayat transaksi</h3><p>100 transaksi penjualan terakhir</p></div></div><div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Tanggal</th><th>Metode</th><th>Status</th><th>Total</th><th>Aksi</th></tr></thead><tbody>{sales.map(s=><tr key={s.id}><td><b>{s.invoice}</b></td><td>{s.customer_name}</td><td>{dateTime(s.created_at)}</td><td><span className="soft-tag">{s.payment_method}</span></td><td><span className={s.status==="cancelled"?"stock-low":"stock-ok"}>{s.status==="cancelled"?"Dibatalkan":"Lunas"}</span></td><td><b>{money(s.total)}</b></td><td><div className="row-actions"><button title="Cetak struk" onClick={()=>printReceipt(s)} disabled={s.status==="cancelled"}><Printer size={15}/></button><button title="Batalkan transaksi" onClick={()=>void cancelSale(s)} disabled={s.status==="cancelled"}>×</button><button title="Sembunyikan dari riwayat; laporan tetap menghitung" onClick={()=>void deleteSaleHistory(s)}><Trash2 size={15}/></button></div></td></tr>)}</tbody></table>{!sales.length&&<Empty text="Belum ada transaksi penjualan."/>}</div></section></div>}
+      {tab==="reports"&&<div className="page-content"><div className="page-intro"><div><h2>Laporan penjualan</h2><p>Riwayat transaksi, barang laris, dan pembatalan transaksi.</p></div><div className="row-actions"><button className="button button-outline" onClick={()=>void downloadSalesReport()}><ArrowDownToLine size={16}/>Excel</button><button className="button button-primary" onClick={()=>void printReport()}><Printer size={16}/>PDF</button></div></div><div className="metric-grid report-metrics"><Metric icon={<ShoppingCart/>} label="Total transaksi" value={String(sales.length)} hint="Jumlah transaksi yang tampil di bawah" tone="green"/><Metric icon={<WalletIcon/>} label="Omzet hari ini" value={money(stats.revenue_today)} hint="Berdasarkan transaksi hari ini" tone="blue"/></div><section className="surface"><div className="section-heading"><div><h3>Riwayat transaksi</h3><p>100 transaksi penjualan terakhir</p></div></div><div className="table-wrap"><table><thead><tr><th>Barang dibeli</th><th>Pelanggan</th><th>Tanggal</th><th>Metode</th><th>Status</th><th>Total</th><th>Dibayar</th><th>Sisa hutang</th><th>Kembalian</th><th>Aksi</th></tr></thead><tbody>{sales.map(s=><tr key={s.id}><td><b>{s.items.map(item=>`${item.product_name} ×${item.quantity}`).join(", ")||"Barang tidak tersedia"}</b><small className="cell-sub">{s.invoice}</small></td><td>{s.customer_name}</td><td>{dateTime(s.created_at)}</td><td><span className="soft-tag">{s.payment_method}</span></td><td><span className={salePaymentTone(s)}>{salePaymentStatus(s)}</span></td><td><b>{money(s.total)}</b></td><td>{money(s.paid)}</td><td>{money(s.balance)}</td><td>{money(s.change)}</td><td><div className="row-actions"><button title="Cetak struk" onClick={()=>printReceipt(s)} disabled={s.status==="cancelled"}><Printer size={15}/></button><button title="Batalkan transaksi" onClick={()=>void cancelSale(s)} disabled={s.status==="cancelled"}>×</button><button title="Sembunyikan dari riwayat; laporan tetap menghitung" onClick={()=>void deleteSaleHistory(s)}><Trash2 size={15}/></button></div></td></tr>)}</tbody></table>{!sales.length&&<Empty text="Belum ada transaksi penjualan."/>}</div></section></div>}
 
       {tab==="debt"&&<div className="page-content"><div className="page-intro"><div><h2>Utang kepada supplier</h2><p>Cara mengisi: buka Barang masuk, tambah barang, lalu isi nominal yang sudah dibayar sekarang. Bagian sisanya akan otomatis masuk ke halaman ini.</p></div><span className="count-badge">Total utang {money(supplierDebt.total)}</span></div><section className="surface"><div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Supplier</th><th>Tanggal</th><th>Total</th><th>Sudah dibayar</th><th>Sisa utang</th><th>Status</th><th>Aksi</th></tr></thead><tbody>{supplierDebt.items.map(p=><tr key={p.id}><td><b>{p.invoice}</b></td><td>{p.supplier_name||"-"}</td><td>{dateTime(p.created_at)}</td><td>{money(p.total)}</td><td>{money(p.paid_amount)}</td><td><b>{money(p.debt)}</b></td><td><span className={p.payment_status==="paid"?"stock-ok":"stock-low"}>{p.payment_status==="paid"?"Lunas":p.payment_status==="partial"?"Sebagian":"Belum bayar"}</span></td><td><button className="button button-outline" onClick={()=>void paySupplier(p)}>Catat pembayaran</button></td></tr>)}</tbody></table>{!supplierDebt.items.length&&<Empty text="Tidak ada utang supplier."/>}</div></section></div>}
 
-      {tab==="finance"&&<div className="page-content"><div className="page-intro"><div><h2>Keuangan & laba</h2><p>Keuntungan kotor, keuntungan bersih, modal barang, dan pengeluaran operasional.</p></div><button className="button button-outline" onClick={()=>window.open(API+"/reports/print","_blank")}><Printer size={16}/> Cetak/PDF</button></div>
-        {report&&<><div className="metric-grid">{Object.entries(report.periods||{}).map(([name,v]:[string,any])=><Metric key={name} icon={<WalletIcon/>} label={"Keuntungan bersih "+name} value={money(v.net_profit)} hint={"Kotor "+money(v.gross_profit)+" · Beban "+money(v.expenses)} tone={v.net_profit>=0?"green":"orange"}/>)}</div><div className="metric-grid report-metrics"><Metric icon={<Boxes/>} label="Total modal barang" value={money(report.inventory_modal)} hint="Stok saat ini × harga modal" tone="violet"/><Metric icon={<Building2/>} label="Utang supplier" value={money(report.supplier_debt)} hint="Sisa pembayaran pembelian" tone="orange"/></div></>}
-        <div className="dashboard-grid"><section className="surface"><div className="section-heading"><div><h3>Tambah pengeluaran operasional</h3><p>Contoh: bensin, piket, listrik, atau ongkos.</p></div></div><form onSubmit={saveExpense}><Field label="Kategori"><select value={expenseCategory} onChange={e=>setExpenseCategory(e.target.value)}>{["Operasional","Bensin","Piket","Listrik","Air","Transport","Perawatan","Lainnya"].map(x=><option key={x}>{x}</option>)}</select></Field><Field label="Keterangan"><input value={expenseDescription} onChange={e=>setExpenseDescription(e.target.value)} placeholder="Contoh: beli bensin delivery"/></Field><Field label="Nominal (Rp)"><input type="number" min="1" value={expenseAmount} onChange={e=>setExpenseAmount(e.target.value)} /></Field><button className="button button-primary">Simpan pengeluaran</button></form></section><section className="surface"><div className="section-heading"><div><h3>Pengeluaran terbaru</h3><p>Catatan biaya operasional</p></div></div><div className="table-wrap"><table><thead><tr><th>Tanggal</th><th>Kategori</th><th>Keterangan</th><th>Jumlah</th></tr></thead><tbody>{expenses.map(x=><tr key={x.id}><td>{dateTime(x.expense_date)}</td><td>{x.category}</td><td>{x.description||"-"}</td><td><b>{money(x.amount)}</b></td></tr>)}</tbody></table>{!expenses.length&&<Empty text="Belum ada pengeluaran."/>}</div></section></div>
+      {tab==="finance"&&<div className="page-content"><div className="page-intro"><div><h2>Keuangan & laba</h2><p>Laba dihitung dari omzet dikurangi modal barang terjual. Utang, piutang, dan pengeluaran hanya ditampilkan terpisah.</p></div><button className="button button-outline" onClick={()=>void printReport()}><Printer size={16}/> Cetak/PDF</button></div>
+        {report&&<><div className="metric-grid">{Object.entries(report.periods||{}).map(([name,v]:[string,any])=><Metric key={name} icon={<WalletIcon/>} label={"Laba (pengeluaran terpisah) "+name} value={money(v.gross_profit)} hint={"Omzet dikurangi modal: "+money(v.gross_profit)+" · Pengeluaran tercatat: "+money(v.expenses)} tone={v.gross_profit>=0?"green":"orange"}/>)}</div><div className="metric-grid finance-summary-grid"><Metric icon={<Boxes/>} label="Total modal barang" value={money(report.inventory_modal)} hint="Stok saat ini × harga modal" tone="violet"/><Metric icon={<Building2/>} label="Utang supplier" value={money(report.supplier_debt)} hint="Sisa pembayaran pembelian" tone="orange"/><Metric icon={<WalletIcon/>} label="Total piutang pelanggan" value={money(customerDebt.total)} hint="Saldo seluruh transaksi hutang yang belum lunas" tone="orange"/><Metric icon={<ArrowDownToLine/>} label="Total seluruh pengeluaran" value={money(totalExpenses)} hint="Akumulasi semua catatan pengeluaran" tone="orange"/></div></>}
+        <div className="dashboard-grid"><section className="surface"><div className="section-heading"><div><h3>Tambah pengeluaran operasional</h3><p>Contoh: bensin, piket, listrik, atau ongkos.</p></div></div><form onSubmit={saveExpense}><Field label="Kategori"><select value={expenseCategory} onChange={e=>setExpenseCategory(e.target.value)}>{["Operasional","Bensin","Piket","Listrik","Air","Transport","Perawatan","Lainnya"].map(x=><option key={x}>{x}</option>)}</select></Field><Field label="Keterangan"><input value={expenseDescription} onChange={e=>setExpenseDescription(e.target.value)} placeholder="Contoh: beli bensin delivery"/></Field><Field label="Nominal (Rp)"><input type="number" min="1" value={expenseAmount} onChange={e=>setExpenseAmount(e.target.value)} /></Field><button className="button button-primary">Simpan pengeluaran</button></form></section><section className="surface"><div className="section-heading"><div><h3>Pengeluaran terbaru</h3><p>Catatan biaya operasional · Total seluruhnya {money(totalExpenses)}</p></div></div><div className="table-wrap"><table><thead><tr><th>Tanggal</th><th>Kategori</th><th>Keterangan</th><th>Jumlah</th></tr></thead><tbody>{expenses.map(x=><tr key={x.id}><td>{dateTime(x.expense_date)}</td><td>{x.category}</td><td>{x.description||"-"}</td><td><b>{money(x.amount)}</b></td></tr>)}</tbody></table>{!expenses.length&&<Empty text="Belum ada pengeluaran."/>}</div></section></div>
         {report&&<section className="surface"><div className="section-heading"><div><h3>Keuntungan & penjualan per barang</h3><p>Diurutkan berdasarkan jumlah barang paling laris.</p></div></div><div className="table-wrap"><table><thead><tr><th>Barang</th><th>Terjual</th><th>Omzet</th><th>Laba kotor</th></tr></thead><tbody>{report.per_product.map((p:any)=><tr key={p.product_id}><td><b>{p.name}</b></td><td>{p.quantity}</td><td>{money(p.revenue)}</td><td>{money(p.gross_profit)}</td></tr>)}</tbody></table>{!report.per_product?.length&&<Empty text="Belum ada penjualan yang dapat dilaporkan."/>}</div></section>}
       </div>}
 
       {tab==="users"&&<UserManagement/>}
+
+      {tab==="reset-data"&&<div className="page-content"><div className="page-intro"><div><h2>Reset semua data</h2><p>Hapus seluruh data operasional dan mulai kembali dari awal.</p></div></div><section className="surface reset-warning"><div className="section-heading"><div><h3>Perhatian: tindakan ini tidak dapat dibatalkan</h3><p>Data berikut akan dihapus permanen dari database.</p></div></div><ul><li>Barang, stok, lokasi, dan mutasi persediaan</li><li>Transaksi penjualan dan pembelian, termasuk utang dan piutang</li><li>Catatan pengeluaran dan langganan notifikasi perangkat</li></ul><p>Akun pemilik dan akun anggota, termasuk password dan profilnya, tetap dipertahankan.</p><button className="button button-danger" disabled={busy} onClick={()=>void resetAllData()}><Trash2 size={16}/> Reset semua data</button></section></div>}
 
       {tab==="locations"&&<div className="page-content"><div className="page-intro"><div><h2>Lokasi penyimpanan</h2><p>Atur gudang, rak, lorong, dan area penyimpanan barang.</p></div></div><section className="surface"><div className="section-heading"><div><h3>Tambah lokasi baru</h3><p>Gunakan kode lokasi yang mudah ditemukan oleh staf.</p></div></div><form className="inline-form" onSubmit={createLocation}><input required value={locationName} onChange={e=>setLocationName(e.target.value)} placeholder="Contoh: Gudang B2 / Rak Pipa A"/><button className="button button-primary"><Plus size={16}/> Tambah lokasi</button></form></section><div className="location-grid">{locations.map(l=><div className="surface location-card" key={l.id}><div className="location-icon"><Building2 size={22}/></div><div><b>{l.name}</b><small>{l.description||"Area penyimpanan toko"}</small></div><span className="location-id">#{String(l.id).padStart(3,"0")}</span><button className="location-delete" title="Hapus lokasi" aria-label={`Hapus lokasi ${l.name}`} onClick={()=>void deleteLocation(l)}><Trash2 size={16}/></button></div>)}{!locations.length&&<Empty text="Belum ada lokasi penyimpanan."/>}</div></div>}
       <footer className="footer">© powered by bangun jaya company.</footer>
@@ -457,14 +586,14 @@ export default function Home() {
   </main>;
 }
 
-function Metric({icon,label,value,hint,tone}:{icon:React.ReactNode;label:string;value:string;hint:string;tone:string}){
-  return <div className="metric-card"><div className={"metric-icon "+tone}>{icon}</div><div className="metric-label">{label}</div><strong>{value}</strong><small>{hint}</small></div>;
+function Metric({icon,label,value,hint,tone,title}:{icon:React.ReactNode;label:string;value:string;hint:string;tone:string;title?:string}){
+  return <div className="metric-card"><div className={"metric-icon "+tone}>{icon}</div><div className="metric-label">{label}</div><strong title={title}>{value}</strong><small>{hint}</small></div>;
 }
 function Field({label,children}:{label:string;children:React.ReactNode}){return <label className="field"><span>{label}</span>{children}</label>;}
 function Empty({text}:{text:string}){return <div className="empty-state"><Package size={24}/><span>{text}</span></div>;}
 function WalletIcon(){return <ArrowUpRight/>;}
 function ProductTable({products,locations,onDelete,onEdit,onLocationChange,onPrintLabel}:{products:Product[];locations:Location[];onDelete:(p:Product)=>void;onEdit:(p:Product)=>void;onLocationChange:(p:Product,locationId:number|null)=>void;onPrintLabel:(p:Product)=>void}){
-  return <div className="table-wrap"><table><thead><tr><th>Nama barang</th><th>SKU / Barcode</th><th>Lokasi</th><th>Stok</th><th>Modal</th><th>Harga jual</th><th>Ditambahkan</th><th>Aksi</th></tr></thead><tbody>{products.map(p=>{const currentLocationId=locations.find(location=>p.locations.some(value=>value.startsWith(location.name+" (")))?.id??"";return <tr key={p.id}><td><b>{p.name}</b><small className="cell-sub">{p.category||"Umum"} · {p.unit}</small></td><td>{p.sku}<small className="cell-sub mono">{p.barcode}</small></td><td><select className="location-select" aria-label={`Lokasi ${p.name}`} value={currentLocationId} onChange={e=>void onLocationChange(p,e.target.value?Number(e.target.value):null)}><option value="">Belum diatur</option>{locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select>{p.locations.length>0&&<small className="cell-sub">{p.locations.join(", ")}</small>}</td><td><span className={p.stock<=p.min_stock?"stock-low":"stock-ok"}>{p.stock} {p.unit}</span></td><td>{money(p.cost||0)}</td><td>{money(p.price)}</td><td>{weekdayDate(p.created_at)}</td><td><div className="row-actions"><button title="Edit informasi barang" onClick={()=>onEdit(p)}>✎</button><button title="Hapus barang dari katalog" onClick={()=>onDelete(p)}><Trash2 size={15}/></button><button title="Cetak label nama & harga" onClick={()=>onPrintLabel(p)}><Barcode size={15}/></button></div></td></tr>;})}</tbody></table>{!products.length&&<Empty text="Barang belum tersedia. Tambahkan barang pertama."/>}</div>;
+  return <div className="table-wrap"><table><thead><tr><th>Nama barang</th><th>SKU / Barcode</th><th>Lokasi</th><th>Stok / batas minimum</th><th>Modal</th><th>Harga jual</th><th>Ditambahkan</th><th>Aksi</th></tr></thead><tbody>{products.map(p=>{const currentLocationId=locations.find(location=>p.locations.some(value=>value.startsWith(location.name+" (")))?.id??"";return <tr key={p.id}><td><b>{p.name}</b><small className="cell-sub">{p.category||"Umum"} · {p.unit}</small></td><td>{p.sku}<small className="cell-sub mono">{p.barcode}</small></td><td><select className="location-select" aria-label={`Lokasi ${p.name}`} value={currentLocationId} onChange={e=>void onLocationChange(p,e.target.value?Number(e.target.value):null)}><option value="">Belum diatur</option>{locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select>{p.locations.length>0&&<small className="cell-sub">{p.locations.join(", ")}</small>}</td><td><span className={p.stock<=p.min_stock?"stock-low":"stock-ok"}>{p.stock} {p.unit}</span><small className="cell-sub">Minimum {p.min_stock} {p.unit}</small></td><td>{money(p.cost||0)}</td><td>{money(p.price)}</td><td>{weekdayDate(p.created_at)}</td><td><div className="row-actions"><button title="Edit informasi barang" onClick={()=>onEdit(p)}>✎</button><button title="Hapus barang dari katalog" onClick={()=>onDelete(p)}><Trash2 size={15}/></button><button title="Cetak label nama & harga" onClick={()=>onPrintLabel(p)}><Barcode size={15}/></button></div></td></tr>;})}</tbody></table>{!products.length&&<Empty text="Barang belum tersedia. Tambahkan barang pertama."/>}</div>;
 }
 
 

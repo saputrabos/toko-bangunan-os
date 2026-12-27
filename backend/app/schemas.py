@@ -98,6 +98,13 @@ class SaleCreate(BaseModel):
     payment_method: str = "Tunai"
     items: list[SaleItemCreate] = Field(min_length=1)
 
+class CashierRequestCreate(BaseModel):
+    customer_name: str = Field(default="Pelanggan umum", max_length=160)
+    items: list[SaleItemCreate] = Field(min_length=1)
+
+class SalePayment(BaseModel):
+    amount: int = Field(gt=0)
+
 class PurchaseItemCreate(BaseModel):
     product_id: int
     quantity: int = Field(gt=0)

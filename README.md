@@ -26,9 +26,13 @@ API docs: http://127.0.0.1:8000/docs
 cd frontend
 npm install
 Copy-Item .env.example .env.local
-npm run dev
+$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like "192.168.*" } | Select-Object -First 1 -ExpandProperty IPAddress)
+& "$env:LOCALAPPDATA\mkcert\mkcert-v1.4.4-windows-amd64.exe" -cert-file certificates\dev-lan.pem -key-file certificates\dev-lan-key.pem $ip localhost
+npm run dev -- --experimental-https --hostname 0.0.0.0 --experimental-https-key certificates\dev-lan-key.pem --experimental-https-cert certificates\dev-lan.pem
 ```
-Buka http://localhost:3000
+Buka https://localhost:3000 di komputer. Untuk membuka dari HP di Wi-Fi yang sama, gunakan `https://<IP komputer>:3000` (contoh `https://192.168.1.14:3000`). API diteruskan oleh frontend, jadi backend tetap hanya perlu berjalan lokal.
+
+Jika browser HP menampilkan peringatan sertifikat, instal sertifikat CA publik dari `%LOCALAPPDATA%\mkcert\rootCA.pem` pada HP, lalu buka ulang alamat HTTPS dan izinkan akses kamera. Jangan bagikan file `rootCA-key.pem`.
 
 ## Login dan akun pengguna
 - Saat pertama kali membuka aplikasi, buat akun pemilik melalui halaman setup. Akun pemilik hanya dapat dibuat sekali.

@@ -1,4 +1,4 @@
-import io, json, logging, os, uuid
+import csv, io, json, logging, os, uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import BackgroundTasks, FastAPI, Depends, HTTPException, Request
@@ -95,6 +95,9 @@ class PasswordInput(BaseModel):
     current_password: str
     new_password: str = Field(min_length=8, max_length=128)
 
+class ResetDataInput(BaseModel):
+    confirmation: str
+
 def user_payload(user):
     return {"id": user.id, "username": user.username, "full_name": user.full_name, "profile_description": user.profile_description or "", "profile_image": user.profile_image, "is_owner": user.is_owner, "is_active": user.is_active, "created_at": user.created_at.isoformat() if user.created_at else None}
 
@@ -139,6 +142,7 @@ def member_can_access(method: str, path: str) -> bool:
         ("GET", "/dashboard"),
         ("GET", "/products"),
         ("POST", "/sales"),
+        ("POST", "/cashier/requests"),
     }:
         return True
     return method == "GET" and path.startswith("/scan/")
@@ -226,6 +230,27 @@ def delete_user(user_id: int, request: Request, db: Session = Depends(get_db)):
     db.delete(user); db.commit()
     return {"message": "Pengguna berhasil dihapus"}
 
+@app.post("/admin/reset-data")
+def reset_business_data(payload: ResetDataInput, request: Request, db: Session = Depends(get_db)):
+    require_owner(request)
+    if payload.confirmation != "RESET DATA":
+        raise HTTPException(400, "Konfirmasi reset tidak sesuai")
+    deleted = {
+        "push_subscriptions": db.query(models.PushSubscription).delete(synchronize_session=False),
+        "sale_items": db.query(models.SaleItem).delete(synchronize_session=False),
+        "purchase_items": db.query(models.PurchaseItem).delete(synchronize_session=False),
+        "stock_movements": db.query(models.StockMovement).delete(synchronize_session=False),
+        "product_locations": db.query(models.ProductLocation).delete(synchronize_session=False),
+        "sales": db.query(models.Sale).delete(synchronize_session=False),
+        "purchases": db.query(models.Purchase).delete(synchronize_session=False),
+        "operational_expenses": db.query(models.OperationalExpense).delete(synchronize_session=False),
+        "products": db.query(models.Product).delete(synchronize_session=False),
+        "locations": db.query(models.Location).delete(synchronize_session=False),
+        "suppliers": db.query(models.Supplier).delete(synchronize_session=False),
+    }
+    db.commit()
+    return {"message": "Semua data usaha berhasil direset. Akun tetap tersimpan.", "deleted": deleted}
+
 @app.put("/auth/password")
 def change_password(payload: PasswordInput, request: Request, db: Session = Depends(get_db)):
     user = db.get(models.User, request.state.user_id)
@@ -274,7 +299,7 @@ def product_dict(p, include_cost=True):
     return {"id":p.id,"sku":p.sku,"name":p.name,"category":p.category or "","unit":p.unit,"barcode":p.barcode,"factory_barcode":p.factory_barcode,"stock":p.stock,"min_stock":p.min_stock,"price":p.price,"cost":(p.cost or 0) if include_cost else 0,"created_at":p.created_at.isoformat() if p.created_at else None,"locations":[f"{x.location.name} ({x.quantity})" for x in p.locations]}
 
 def sale_dict(s, include_cost=True):
-    return {"id":s.id,"invoice":s.invoice,"customer_name":s.customer_name,"cashier_user_id":s.cashier_user_id,"cashier_name":s.cashier_name,"subtotal":s.subtotal,"discount":s.discount,"total":s.total,"paid":s.paid,"change":s.change,"payment_method":s.payment_method,"status":s.status or "completed","cancel_reason":s.cancel_reason or "","cancelled_at":s.cancelled_at.isoformat() if s.cancelled_at else None,"created_at":s.created_at.isoformat() if s.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"price":i.price,**({"cost":i.cost or 0} if include_cost else {}),"line_total":i.line_total} for i in s.items]}
+    return {"id":s.id,"invoice":s.invoice,"customer_name":s.customer_name,"cashier_user_id":s.cashier_user_id,"cashier_name":s.cashier_name,"subtotal":s.subtotal,"discount":s.discount,"total":s.total,"paid":s.paid,"change":s.change,"balance":max(0,s.total-(s.paid or 0)),"payment_method":s.payment_method,"status":s.status or "completed","cancel_reason":s.cancel_reason or "","cancelled_at":s.cancelled_at.isoformat() if s.cancelled_at else None,"created_at":s.created_at.isoformat() if s.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"price":i.price,**({"cost":i.cost or 0} if include_cost else {}),"line_total":i.line_total} for i in s.items]}
 
 def purchase_dict(p):
     paid=p.paid_amount or 0
@@ -335,10 +360,37 @@ def send_sale_push_notifications(sale_id: int):
 
 @app.get("/dashboard")
 def dashboard(request: Request, db: Session = Depends(get_db)):
-    today = date.today().isoformat()
+    now = datetime.now()
+    today = now.date().isoformat()
+    week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
     sales_today = db.query(models.Sale).filter(func.date(models.Sale.created_at)==today,models.Sale.status!="cancelled",models.Sale.is_hidden==False).all()
+    weekly_best_seller = db.query(
+        models.SaleItem.product_name,
+        func.sum(models.SaleItem.quantity).label("quantity"),
+    ).join(models.Sale, models.Sale.id==models.SaleItem.sale_id).filter(
+        models.Sale.created_at>=week_start,
+        models.Sale.status!="cancelled",
+        models.Sale.is_hidden==False,
+    ).group_by(
+        models.SaleItem.product_id,
+        models.SaleItem.product_name,
+    ).order_by(
+        func.sum(models.SaleItem.quantity).desc(),
+        models.SaleItem.product_name.asc(),
+    ).first()
     supplier_debt=db.query(func.coalesce(func.sum(models.Purchase.total-models.Purchase.paid_amount),0)).scalar() or 0
-    return {"products":db.query(models.Product).filter_by(is_active=True).count(),"locations":db.query(models.Location).count(),"low_stock":db.query(models.Product).filter(models.Product.stock <= models.Product.min_stock, models.Product.is_active == True).count(),"total_units":db.query(func.coalesce(func.sum(models.Product.stock),0)).filter(models.Product.is_active==True).scalar(),"revenue_today":sum(x.total for x in sales_today),"transactions_today":len(sales_today),"sales_count":db.query(models.Sale).filter(models.Sale.status!="cancelled",models.Sale.is_hidden==False).count(),"supplier_debt":supplier_debt if request.state.is_owner else 0,"recent_sales":[sale_dict(x,include_cost=request.state.is_owner) for x in db.query(models.Sale).filter_by(is_hidden=False).order_by(models.Sale.id.desc()).limit(6).all()]}
+    return {
+        "products":db.query(models.Product).filter_by(is_active=True).count(),
+        "locations":db.query(models.Location).count(),
+        "low_stock":db.query(models.Product).filter(models.Product.stock <= models.Product.min_stock, models.Product.is_active == True).count(),
+        "total_units":db.query(func.coalesce(func.sum(models.Product.stock),0)).filter(models.Product.is_active==True).scalar(),
+        "revenue_today":sum(x.total for x in sales_today),
+        "transactions_today":len(sales_today),
+        "sales_count":db.query(models.Sale).filter(models.Sale.status!="cancelled",models.Sale.is_hidden==False).count(),
+        "supplier_debt":supplier_debt if request.state.is_owner else 0,
+        "weekly_best_seller":{"name":weekly_best_seller[0],"quantity":weekly_best_seller[1]} if weekly_best_seller else None,
+        "recent_sales":[sale_dict(x,include_cost=request.state.is_owner) for x in db.query(models.Sale).filter_by(is_hidden=False).order_by(models.Sale.id.desc()).limit(6).all()],
+    }
 
 @app.get("/locations", response_model=list[schemas.LocationOut])
 def list_locations(db: Session = Depends(get_db)):
@@ -443,6 +495,8 @@ def list_sales(db: Session = Depends(get_db)):
 def hide_sale_history(sale_id: int, db: Session = Depends(get_db)):
     sale=db.query(models.Sale).filter_by(id=sale_id,is_hidden=False).first()
     if not sale: raise HTTPException(404,"Riwayat transaksi tidak ditemukan")
+    if sale.payment_method=="Hutang" and sale.status!="cancelled" and (sale.paid or 0)<sale.total:
+        raise HTTPException(409,"Piutang yang belum lunas tidak dapat disembunyikan dari riwayat")
     sale.is_hidden=True
     db.commit()
     return {"message":"Transaksi disembunyikan; stok dan laporan tidak berubah"}
@@ -462,8 +516,11 @@ def create_sale(payload: schemas.SaleCreate, request: Request, background_tasks:
         line=p.price*quantity; subtotal+=line; prepared.append((p,quantity,line))
     if payload.discount > subtotal: raise HTTPException(400,"Diskon melebihi subtotal")
     total=subtotal-payload.discount
-    if payload.paid < total: raise HTTPException(400,"Uang pembayaran kurang")
-    sale=models.Sale(invoice="INV-"+uuid.uuid4().hex[:8].upper(),customer_name=payload.customer_name or "Pelanggan umum",cashier_user_id=cashier.id,cashier_name=cashier.full_name,subtotal=subtotal,discount=payload.discount,total=total,paid=payload.paid,change=payload.paid-total,payment_method=payload.payment_method)
+    is_debt=payload.payment_method=="Hutang"
+    if is_debt and not payload.customer_name.strip(): raise HTTPException(400,"Nama pelanggan wajib diisi untuk transaksi hutang")
+    if is_debt and payload.paid>total: raise HTTPException(400,"Pembayaran awal melebihi total transaksi")
+    if not is_debt and payload.paid < total: raise HTTPException(400,"Uang pembayaran kurang")
+    sale=models.Sale(invoice="INV-"+uuid.uuid4().hex[:8].upper(),customer_name=payload.customer_name or "Pelanggan umum",cashier_user_id=cashier.id,cashier_name=cashier.full_name,subtotal=subtotal,discount=payload.discount,total=total,paid=payload.paid,change=max(0,payload.paid-total),payment_method=payload.payment_method)
     db.add(sale); db.flush()
     for p,qty,line in prepared:
         p.stock-=qty
@@ -475,11 +532,69 @@ def create_sale(payload: schemas.SaleCreate, request: Request, background_tasks:
         background_tasks.add_task(send_sale_push_notifications, sale.id)
     return sale_dict(sale,include_cost=request.state.is_owner)
 
+@app.post("/cashier/requests")
+def create_cashier_request(payload: schemas.CashierRequestCreate, db: Session = Depends(get_db)):
+    quantities={}
+    for item in payload.items:
+        quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
+    prepared=[]
+    total_cost=0
+    for product_id, quantity in quantities.items():
+        product=db.query(models.Product).filter_by(id=product_id,is_active=True).with_for_update().first()
+        if not product: raise HTTPException(404,f"Produk ID {product_id} tidak ditemukan")
+        if product.stock<quantity: raise HTTPException(400,f"Stok {product.name} tidak mencukupi (tersedia {product.stock})")
+        unit_cost=product.cost or 0
+        total_cost+=unit_cost*quantity
+        prepared.append((product,quantity,unit_cost))
+    customer_name=payload.customer_name.strip() or "Pelanggan umum"
+    item_description=", ".join(f"{product.name} x{quantity} @ Rp {unit_cost:,}" for product,quantity,unit_cost in prepared)
+    expense=models.OperationalExpense(
+        category="Barang diminta",
+        description=f"{customer_name}: {item_description}",
+        amount=total_cost,
+    )
+    db.add(expense)
+    for product,quantity,_ in prepared:
+        product.stock-=quantity
+        db.add(models.StockMovement(product_id=product.id,change=-quantity,note=f"Barang diminta: {customer_name}"))
+        if product.locations:
+            product.locations[0].quantity=max(0,product.locations[0].quantity-quantity)
+    db.commit()
+    db.refresh(expense)
+    return {"message":"Barang diminta dicatat sebagai pengeluaran dan stok dikurangi"}
+
+@app.get("/customer-debts")
+def list_customer_debts(db: Session = Depends(get_db)):
+    rows=db.query(models.Sale).filter(
+        models.Sale.payment_method=="Hutang",
+        models.Sale.status!="cancelled",
+        models.Sale.is_hidden==False,
+        models.Sale.paid<models.Sale.total,
+    ).order_by(models.Sale.created_at.desc()).all()
+    total=sum(max(0,sale.total-(sale.paid or 0)) for sale in rows)
+    return {"total":total,"items":[sale_dict(sale) for sale in rows]}
+
+@app.post("/sales/{sale_id}/payment")
+def pay_customer_debt(sale_id: int, payload: schemas.SalePayment, db: Session = Depends(get_db)):
+    sale=db.query(models.Sale).filter_by(id=sale_id,is_hidden=False).with_for_update().first()
+    if not sale: raise HTTPException(404,"Transaksi piutang tidak ditemukan")
+    if sale.payment_method!="Hutang": raise HTTPException(400,"Transaksi ini bukan piutang pelanggan")
+    if sale.status=="cancelled": raise HTTPException(409,"Transaksi yang dibatalkan tidak dapat menerima pembayaran")
+    remaining=max(0,sale.total-(sale.paid or 0))
+    if remaining<=0: raise HTTPException(409,"Piutang ini sudah lunas")
+    if payload.amount>remaining: raise HTTPException(400,"Pembayaran melebihi sisa piutang")
+    sale.paid=(sale.paid or 0)+payload.amount
+    db.commit()
+    db.refresh(sale)
+    return sale_dict(sale)
+
 @app.post("/sales/{sale_id}/cancel")
 def cancel_sale(sale_id: int, payload: schemas.CancelSale, db: Session = Depends(get_db)):
     sale=db.query(models.Sale).filter_by(id=sale_id).first()
     if not sale: raise HTTPException(404,"Transaksi tidak ditemukan")
     if (sale.status or "completed")=="cancelled": raise HTTPException(409,"Transaksi sudah dibatalkan")
+    if sale.payment_method=="Hutang" and (sale.paid or 0)>0:
+        raise HTTPException(409,"Piutang yang sudah menerima pembayaran tidak dapat dibatalkan")
     for item in sale.items:
         p=db.get(models.Product,item.product_id)
         if p:
@@ -588,7 +703,7 @@ def reports(db: Session = Depends(get_db)):
         expenses=db.query(models.OperationalExpense)
         if name!="keseluruhan": expenses=expenses.filter(models.OperationalExpense.expense_date>=start)
         expense_total=sum(x.amount for x in expenses.all())
-        periods[name]={ "revenue":revenue,"gross_profit":gross,"expenses":expense_total,"net_profit":gross-expense_total,"transactions":len(sales)}
+        periods[name]={ "revenue":revenue,"gross_profit":gross,"expenses":expense_total,"net_profit":gross,"transactions":len(sales)}
     product_sales={}
     for sale in db.query(models.Sale).filter(models.Sale.status!="cancelled",models.Sale.is_hidden==False).all():
         for item in sale.items:
@@ -596,7 +711,14 @@ def reports(db: Session = Depends(get_db)):
             row["quantity"]+=item.quantity; row["revenue"]+=item.line_total; row["cost"]+=(item.cost or 0)*item.quantity
     best=sorted(([{**row,"gross_profit":row["revenue"]-row["cost"]}][0] for row in product_sales.values()),key=lambda x:x["quantity"],reverse=True)
     inventory_modal=db.query(func.coalesce(func.sum(models.Product.stock*models.Product.cost),0)).filter(models.Product.is_active==True).scalar() or 0
-    return {"periods":periods,"per_product":best,"inventory_modal":inventory_modal,"supplier_debt":sum(max(0,x.total-(x.paid_amount or 0)) for x in db.query(models.Purchase).all())}
+    customer_debts=db.query(models.Sale).filter(
+        models.Sale.payment_method=="Hutang",
+        models.Sale.status!="cancelled",
+        models.Sale.is_hidden==False,
+        models.Sale.paid<models.Sale.total,
+    ).all()
+    customer_debt_total=sum(max(0,sale.total-(sale.paid or 0)) for sale in customer_debts)
+    return {"periods":periods,"per_product":best,"inventory_modal":inventory_modal,"supplier_debt":sum(max(0,x.total-(x.paid_amount or 0)) for x in db.query(models.Purchase).all()),"customer_debt":customer_debt_total}
 
 @app.get("/reports/calendar")
 def reports_calendar(month: str, db: Session = Depends(get_db)):
@@ -626,7 +748,7 @@ def reports_calendar(month: str, db: Session = Depends(get_db)):
         key=expense.expense_date.date().isoformat()
         row=days.setdefault(key,{"transactions":0,"revenue":0,"cost":0,"expenses":0})
         row["expenses"]+=expense.amount
-    return {"days":{key:{"transaction_count":row["transactions"],"revenue":row["revenue"],"gross_profit":row["revenue"]-row["cost"],"expenses":row["expenses"],"net_profit":row["revenue"]-row["cost"]-row["expenses"]} for key,row in days.items()}}
+    return {"days":{key:{"transaction_count":row["transactions"],"revenue":row["revenue"],"gross_profit":row["revenue"]-row["cost"],"expenses":row["expenses"],"net_profit":row["revenue"]-row["cost"]} for key,row in days.items()}}
 
 @app.get("/reports/day")
 def reports_day(day: date, request: Request, db: Session = Depends(get_db)):
@@ -646,20 +768,22 @@ def reports_day(day: date, request: Request, db: Session = Depends(get_db)):
     ).all()
     expense_total=sum(expense.amount for expense in expenses)
     gross_profit=revenue-cost
-    return {"date":day.isoformat(),"transaction_count":len(completed),"revenue":revenue,"gross_profit":gross_profit,"expenses":expense_total,"net_profit":gross_profit-expense_total,"sales":[sale_dict(sale,include_cost=request.state.is_owner) for sale in visible_sales]}
+    return {"date":day.isoformat(),"transaction_count":len(completed),"revenue":revenue,"gross_profit":gross_profit,"expenses":expense_total,"net_profit":gross_profit,"sales":[sale_dict(sale,include_cost=request.state.is_owner) for sale in visible_sales]}
 
 @app.get("/reports/export.csv")
 def export_csv(db: Session = Depends(get_db)):
-    output=io.StringIO(); output.write("Invoice,Pelanggan,Tanggal,Status,Subtotal,Diskon,Total,Metode\n")
+    output=io.StringIO(newline="")
+    writer=csv.writer(output)
+    writer.writerow(["Invoice","Pelanggan","Tanggal","Status","Subtotal","Diskon","Total","Metode","Dibayar","Kembalian","Sisa hutang"])
     for s in db.query(models.Sale).filter_by(is_hidden=False).order_by(models.Sale.created_at.desc()).all():
-        output.write(f"{s.invoice},{(s.customer_name or '').replace(',',' ')},{s.created_at},{s.status or 'completed'},{s.subtotal},{s.discount},{s.total},{s.payment_method}\n")
+        writer.writerow([s.invoice,s.customer_name or "",s.created_at,s.status or "completed",s.subtotal,s.discount,s.total,s.payment_method,s.paid,s.change,max(0,s.total-(s.paid or 0))])
     output.seek(0)
     return StreamingResponse(iter([output.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=laporan-transaksi.csv"})
 
 @app.get("/reports/print")
 def print_report(db: Session = Depends(get_db)):
     report=reports(db)
-    period_rows="".join(f"<tr><td>{name.title()}</td><td>Rp {v['revenue']:,}</td><td>Rp {v['gross_profit']:,}</td><td>Rp {v['expenses']:,}</td><td>Rp {v['net_profit']:,}</td></tr>" for name,v in report["periods"].items())
+    period_rows="".join(f"<tr><td>{name.title()}</td><td>Rp {v['revenue']:,}</td><td>Rp {v['gross_profit']:,}</td><td>Rp {v['expenses']:,}</td></tr>" for name,v in report["periods"].items())
     product_rows="".join(f"<tr><td>{x['name']}</td><td>{x['quantity']}</td><td>Rp {x['revenue']:,}</td><td>Rp {x['gross_profit']:,}</td></tr>" for x in report["per_product"])
-    html=f"""<!doctype html><html><head><meta charset='utf-8'><title>Laporan Bangun Jaya Abadi</title><style>@page{{size:A4;margin:14mm}}body{{font-family:Arial;color:#222;font-size:12px}}h1{{font-size:18px}}table{{width:100%;border-collapse:collapse;margin:10px 0}}th,td{{border:1px solid #bbb;padding:7px;text-align:left}}th{{background:#eee}}@media print{{button{{display:none}}}}</style></head><body><button onclick='window.print()'>Cetak / Simpan PDF</button><h1>Laporan Bangun Jaya Abadi</h1><p>Tanggal cetak: {datetime.now().strftime('%d-%m-%Y %H:%M')}</p><h2>Ringkasan keuntungan</h2><table><thead><tr><th>Periode</th><th>Omzet</th><th>Keuntungan kotor</th><th>Beban</th><th>Keuntungan bersih</th></tr></thead><tbody>{period_rows}</tbody></table><p><b>Total modal barang:</b> Rp {report['inventory_modal']:,} &nbsp; <b>Utang supplier:</b> Rp {report['supplier_debt']:,}</p><h2>Barang paling laris</h2><table><thead><tr><th>Barang</th><th>Terjual</th><th>Omzet</th><th>Laba kotor</th></tr></thead><tbody>{product_rows}</tbody></table></body></html>"""
+    html=f"""<!doctype html><html><head><meta charset='utf-8'><title>Laporan Bangun Jaya Abadi</title><style>@page{{size:A4;margin:14mm}}body{{font-family:Arial;color:#222;font-size:12px}}h1{{font-size:18px}}table{{width:100%;border-collapse:collapse;margin:10px 0}}th,td{{border:1px solid #bbb;padding:7px;text-align:left}}th{{background:#eee}}@media print{{button{{display:none}}}}</style></head><body><button onclick='window.print()'>Cetak / Simpan PDF</button><h1>Laporan Bangun Jaya Abadi</h1><p>Tanggal cetak: {datetime.now().strftime('%d-%m-%Y %H:%M')}</p><h2>Ringkasan omzet & laba (pengeluaran tidak mengurangi laba)</h2><table><thead><tr><th>Periode</th><th>Omzet</th><th>Laba setelah modal barang</th><th>Pengeluaran tercatat (tidak memengaruhi laba)</th></tr></thead><tbody>{period_rows}</tbody></table><p><b>Total modal barang:</b> Rp {report['inventory_modal']:,} &nbsp; <b>Utang supplier:</b> Rp {report['supplier_debt']:,} &nbsp; <b>Piutang pelanggan:</b> Rp {report['customer_debt']:,}</p><h2>Barang paling laris</h2><table><thead><tr><th>Barang</th><th>Terjual</th><th>Omzet</th><th>Laba kotor</th></tr></thead><tbody>{product_rows}</tbody></table></body></html>"""
     return HTMLResponse(html)

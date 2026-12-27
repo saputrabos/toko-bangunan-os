@@ -4,7 +4,7 @@ import { Bell, Camera, LogOut, Save, Store, UserRound, X } from "lucide-react";
 import { AuthProfileContext } from "./auth-profile-context";
 import type { AuthUser } from "./auth-profile-context";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "/api";
 
 function base64UrlToUint8Array(value:string){
   const base64=(value+"=".repeat((4-value.length%4)%4)).replace(/-/g,"+").replace(/_/g,"/");
