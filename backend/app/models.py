@@ -76,6 +76,7 @@ class Sale(Base):
     total = Column(Integer, default=0)
     paid = Column(Integer, default=0)
     change = Column(Integer, default=0)
+    transaction_type = Column(String(20), default="sale", nullable=False, server_default="sale")
     payment_method = Column(String(30), default="Tunai")
     cashier_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     cashier_name = Column(String(120), nullable=True)

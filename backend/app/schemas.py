@@ -1,7 +1,7 @@
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional
+from typing import Literal, Optional
 
 class LocationCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -90,11 +90,13 @@ class StockAdjustment(BaseModel):
 class SaleItemCreate(BaseModel):
     product_id: int
     quantity: int = Field(gt=0)
+    unit_price: Optional[int] = Field(default=None, ge=0)
 
 class SaleCreate(BaseModel):
     customer_name: str = "Pelanggan umum"
     discount: int = Field(default=0, ge=0)
     paid: int = Field(ge=0)
+    transaction_type: Literal["sale", "nempil"] = "sale"
     payment_method: str = "Tunai"
     items: list[SaleItemCreate] = Field(min_length=1)
 

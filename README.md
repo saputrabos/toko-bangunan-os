@@ -73,8 +73,11 @@ Contoh DATABASE_URL:
 ## Fitur aplikasi
 - Dashboard ringkasan jumlah barang, total unit, omzet dan transaksi harian, serta peringatan stok minimum.
 - Katalog barang dengan kategori, satuan, SKU, barcode internal/pabrik, harga jual, stok minimum, dan lokasi penyimpanan.
+- Cetak barcode dan QR pada label terpisah, termasuk cetak massal per jenis kode untuk seluruh produk.
 - Pencarian barang berdasarkan nama, SKU, kategori, dan barcode.
 - Kasir dengan keranjang, diskon, metode pembayaran, validasi pembayaran, dan perhitungan kembalian.
+- Lokasi penyimpanan ditampilkan saat memilih barang di kasir, dan nama kasir tercatat di laporan transaksi.
+- Jenis transaksi Nempil memungkinkan harga satuan diubah per barang tanpa mengubah harga katalog.
 - Scan barcode menggunakan kamera HP atau scanner USB mode keyboard.
 - Penerimaan/pembelian barang dari supplier yang otomatis menambah stok.
 - Mutasi stok untuk penjualan, barang masuk, dan penyesuaian manual.

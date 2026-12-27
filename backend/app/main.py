@@ -1,5 +1,6 @@
 import csv, io, json, logging, os, uuid
 from datetime import date, datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from fastapi import BackgroundTasks, FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -61,6 +62,8 @@ with engine.begin() as connection:
         connection.execute(text("ALTER TABLE sales ADD COLUMN cashier_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL"))
     if "cashier_name" not in sale_columns:
         connection.execute(text("ALTER TABLE sales ADD COLUMN cashier_name VARCHAR(120)"))
+    if "transaction_type" not in sale_columns:
+        connection.execute(text("ALTER TABLE sales ADD COLUMN transaction_type VARCHAR(20) NOT NULL DEFAULT 'sale'"))
 app = FastAPI(title="Bangun Jaya Abadi API", version="0.3.0")
 origins = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in origins], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -299,7 +302,7 @@ def product_dict(p, include_cost=True):
     return {"id":p.id,"sku":p.sku,"name":p.name,"category":p.category or "","unit":p.unit,"barcode":p.barcode,"factory_barcode":p.factory_barcode,"stock":p.stock,"min_stock":p.min_stock,"price":p.price,"cost":(p.cost or 0) if include_cost else 0,"created_at":p.created_at.isoformat() if p.created_at else None,"locations":[f"{x.location.name} ({x.quantity})" for x in p.locations]}
 
 def sale_dict(s, include_cost=True):
-    return {"id":s.id,"invoice":s.invoice,"customer_name":s.customer_name,"cashier_user_id":s.cashier_user_id,"cashier_name":s.cashier_name,"subtotal":s.subtotal,"discount":s.discount,"total":s.total,"paid":s.paid,"change":s.change,"balance":max(0,s.total-(s.paid or 0)),"payment_method":s.payment_method,"status":s.status or "completed","cancel_reason":s.cancel_reason or "","cancelled_at":s.cancelled_at.isoformat() if s.cancelled_at else None,"created_at":s.created_at.isoformat() if s.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"price":i.price,**({"cost":i.cost or 0} if include_cost else {}),"line_total":i.line_total} for i in s.items]}
+    return {"id":s.id,"invoice":s.invoice,"customer_name":s.customer_name,"cashier_user_id":s.cashier_user_id,"cashier_name":s.cashier_name,"subtotal":s.subtotal,"discount":s.discount,"total":s.total,"paid":s.paid,"change":s.change,"balance":max(0,s.total-(s.paid or 0)),"transaction_type":s.transaction_type or "sale","payment_method":s.payment_method,"status":s.status or "completed","cancel_reason":s.cancel_reason or "","cancelled_at":s.cancelled_at.isoformat() if s.cancelled_at else None,"created_at":s.created_at.isoformat() if s.created_at else None,"items":[{"product_id":i.product_id,"product_name":i.product_name,"quantity":i.quantity,"price":i.price,**({"cost":i.cost or 0} if include_cost else {}),"line_total":i.line_total} for i in s.items]}
 
 def purchase_dict(p):
     paid=p.paid_amount or 0
@@ -507,24 +510,33 @@ def create_sale(payload: schemas.SaleCreate, request: Request, background_tasks:
     if not cashier:
         raise HTTPException(401, "Akun kasir tidak ditemukan")
     quantities={}
-    for item in payload.items: quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
+    unit_prices={}
+    for item in payload.items:
+        if item.unit_price is not None and payload.transaction_type!="nempil":
+            raise HTTPException(400,"Harga khusus hanya dapat diatur untuk transaksi nempil")
+        if item.unit_price is not None and item.product_id in unit_prices and unit_prices[item.product_id]!=item.unit_price:
+            raise HTTPException(400,"Harga barang yang sama harus konsisten dalam satu transaksi")
+        quantities[item.product_id]=quantities.get(item.product_id,0)+item.quantity
+        if item.unit_price is not None:
+            unit_prices[item.product_id]=item.unit_price
     prepared=[]; subtotal=0
     for product_id, quantity in quantities.items():
         p=db.query(models.Product).filter_by(id=product_id,is_active=True).with_for_update().first()
         if not p: raise HTTPException(404,f"Produk ID {product_id} tidak ditemukan")
         if p.stock < quantity: raise HTTPException(400,f"Stok {p.name} tidak mencukupi (tersedia {p.stock})")
-        line=p.price*quantity; subtotal+=line; prepared.append((p,quantity,line))
+        unit_price=unit_prices.get(product_id,p.price)
+        line=unit_price*quantity; subtotal+=line; prepared.append((p,quantity,unit_price,line))
     if payload.discount > subtotal: raise HTTPException(400,"Diskon melebihi subtotal")
     total=subtotal-payload.discount
     is_debt=payload.payment_method=="Hutang"
     if is_debt and not payload.customer_name.strip(): raise HTTPException(400,"Nama pelanggan wajib diisi untuk transaksi hutang")
     if is_debt and payload.paid>total: raise HTTPException(400,"Pembayaran awal melebihi total transaksi")
     if not is_debt and payload.paid < total: raise HTTPException(400,"Uang pembayaran kurang")
-    sale=models.Sale(invoice="INV-"+uuid.uuid4().hex[:8].upper(),customer_name=payload.customer_name or "Pelanggan umum",cashier_user_id=cashier.id,cashier_name=cashier.full_name,subtotal=subtotal,discount=payload.discount,total=total,paid=payload.paid,change=max(0,payload.paid-total),payment_method=payload.payment_method)
+    sale=models.Sale(invoice="INV-"+uuid.uuid4().hex[:8].upper(),customer_name=payload.customer_name or "Pelanggan umum",cashier_user_id=cashier.id,cashier_name=cashier.full_name,subtotal=subtotal,discount=payload.discount,total=total,paid=payload.paid,change=max(0,payload.paid-total),transaction_type=payload.transaction_type,payment_method=payload.payment_method)
     db.add(sale); db.flush()
-    for p,qty,line in prepared:
+    for p,qty,unit_price,line in prepared:
         p.stock-=qty
-        db.add(models.SaleItem(sale_id=sale.id,product_id=p.id,product_name=p.name,quantity=qty,price=p.price,cost=p.cost or 0,line_total=line))
+        db.add(models.SaleItem(sale_id=sale.id,product_id=p.id,product_name=p.name,quantity=qty,price=unit_price,cost=p.cost or 0,line_total=line))
         db.add(models.StockMovement(product_id=p.id,change=-qty,note=f"Penjualan {sale.invoice}"))
         if p.locations: p.locations[0].quantity=max(0,p.locations[0].quantity-qty)
     db.commit(); db.refresh(sale)
@@ -774,9 +786,9 @@ def reports_day(day: date, request: Request, db: Session = Depends(get_db)):
 def export_csv(db: Session = Depends(get_db)):
     output=io.StringIO(newline="")
     writer=csv.writer(output)
-    writer.writerow(["Invoice","Pelanggan","Tanggal","Status","Subtotal","Diskon","Total","Metode","Dibayar","Kembalian","Sisa hutang"])
+    writer.writerow(["Invoice","Pelanggan","Kasir","Tanggal","Jenis transaksi","Status","Subtotal","Diskon","Total","Metode","Dibayar","Kembalian","Sisa hutang"])
     for s in db.query(models.Sale).filter_by(is_hidden=False).order_by(models.Sale.created_at.desc()).all():
-        writer.writerow([s.invoice,s.customer_name or "",s.created_at,s.status or "completed",s.subtotal,s.discount,s.total,s.payment_method,s.paid,s.change,max(0,s.total-(s.paid or 0))])
+        writer.writerow([s.invoice,s.customer_name or "",s.cashier_name or "Belum tercatat",s.created_at,s.transaction_type or "sale",s.status or "completed",s.subtotal,s.discount,s.total,s.payment_method,s.paid,s.change,max(0,s.total-(s.paid or 0))])
     output.seek(0)
     return StreamingResponse(iter([output.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=laporan-transaksi.csv"})
 
@@ -785,5 +797,6 @@ def print_report(db: Session = Depends(get_db)):
     report=reports(db)
     period_rows="".join(f"<tr><td>{name.title()}</td><td>Rp {v['revenue']:,}</td><td>Rp {v['gross_profit']:,}</td><td>Rp {v['expenses']:,}</td></tr>" for name,v in report["periods"].items())
     product_rows="".join(f"<tr><td>{x['name']}</td><td>{x['quantity']}</td><td>Rp {x['revenue']:,}</td><td>Rp {x['gross_profit']:,}</td></tr>" for x in report["per_product"])
-    html=f"""<!doctype html><html><head><meta charset='utf-8'><title>Laporan Bangun Jaya Abadi</title><style>@page{{size:A4;margin:14mm}}body{{font-family:Arial;color:#222;font-size:12px}}h1{{font-size:18px}}table{{width:100%;border-collapse:collapse;margin:10px 0}}th,td{{border:1px solid #bbb;padding:7px;text-align:left}}th{{background:#eee}}@media print{{button{{display:none}}}}</style></head><body><button onclick='window.print()'>Cetak / Simpan PDF</button><h1>Laporan Bangun Jaya Abadi</h1><p>Tanggal cetak: {datetime.now().strftime('%d-%m-%Y %H:%M')}</p><h2>Ringkasan omzet & laba (pengeluaran tidak mengurangi laba)</h2><table><thead><tr><th>Periode</th><th>Omzet</th><th>Laba setelah modal barang</th><th>Pengeluaran tercatat (tidak memengaruhi laba)</th></tr></thead><tbody>{period_rows}</tbody></table><p><b>Total modal barang:</b> Rp {report['inventory_modal']:,} &nbsp; <b>Utang supplier:</b> Rp {report['supplier_debt']:,} &nbsp; <b>Piutang pelanggan:</b> Rp {report['customer_debt']:,}</p><h2>Barang paling laris</h2><table><thead><tr><th>Barang</th><th>Terjual</th><th>Omzet</th><th>Laba kotor</th></tr></thead><tbody>{product_rows}</tbody></table></body></html>"""
+    sales_rows="".join(f"<tr><td>{escape(s.invoice)}</td><td>{escape(s.customer_name or 'Pelanggan umum')}</td><td>{escape(s.cashier_name or 'Belum tercatat')}</td><td>{s.created_at.strftime('%d-%m-%Y %H:%M') if s.created_at else '-'}</td><td>Rp {s.total:,}</td></tr>" for s in db.query(models.Sale).filter_by(is_hidden=False).order_by(models.Sale.created_at.desc()).all())
+    html=f"""<!doctype html><html><head><meta charset='utf-8'><title>Laporan Bangun Jaya Abadi</title><style>@page{{size:A4;margin:14mm}}body{{font-family:Arial;color:#222;font-size:12px}}h1{{font-size:18px}}table{{width:100%;border-collapse:collapse;margin:10px 0}}th,td{{border:1px solid #bbb;padding:7px;text-align:left}}th{{background:#eee}}@media print{{button{{display:none}}}}</style></head><body><button onclick='window.print()'>Cetak / Simpan PDF</button><h1>Laporan Bangun Jaya Abadi</h1><p>Tanggal cetak: {datetime.now().strftime('%d-%m-%Y %H:%M')}</p><h2>Ringkasan omzet & laba (pengeluaran tidak mengurangi laba)</h2><table><thead><tr><th>Periode</th><th>Omzet</th><th>Laba setelah modal barang</th><th>Pengeluaran tercatat (tidak memengaruhi laba)</th></tr></thead><tbody>{period_rows}</tbody></table><p><b>Total modal barang:</b> Rp {report['inventory_modal']:,} &nbsp; <b>Utang supplier:</b> Rp {report['supplier_debt']:,} &nbsp; <b>Piutang pelanggan:</b> Rp {report['customer_debt']:,}</p><h2>Transaksi dan kasir</h2><table><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Kasir</th><th>Tanggal</th><th>Total</th></tr></thead><tbody>{sales_rows}</tbody></table><h2>Barang paling laris</h2><table><thead><tr><th>Barang</th><th>Terjual</th><th>Omzet</th><th>Laba kotor</th></tr></thead><tbody>{product_rows}</tbody></table></body></html>"""
     return HTMLResponse(html)
